@@ -602,6 +602,8 @@ function validProfileWrite(path, caller, current, next) {
   const isPhoneAliasPath = parts.length === 2 &&
     current == null &&
     caller.role === 'customer' &&
+    caller.otpSignup === true &&
+    caller.claimedProfileId === parts[1] &&
     String(next?.auth_uid ?? next?.authUid ?? '') === caller.uid &&
     String(next?.phone ?? '').replace(/\D/g, '') === parts[1];
   if ((!isOwnerPath && !isPhoneAliasPath) ||
@@ -609,6 +611,10 @@ function validProfileWrite(path, caller, current, next) {
     return false;
   }
   const isCreate = current == null;
+  if (isCreate &&
+      (caller.otpSignup !== true || caller.claimedProfileId !== parts[1])) {
+    return false;
+  }
   const allowedFields = caller.role === 'merchant'
     ? merchantProfileFields
     : customerProfileFields;
@@ -639,6 +645,19 @@ function validProfileWrite(path, caller, current, next) {
   if (isCreate && caller.role !== 'customer') return false;
   if (isCreate && String(next.role ?? 'customer') !== 'customer') return false;
   if (isCreate && next.is_verified === true) return false;
+  const hasGoogleIdentity = next.auth_provider === 'google' ||
+    next.google_uid != null ||
+    next.google_email != null;
+  if (isCreate && hasGoogleIdentity &&
+      (next.auth_provider !== 'google' ||
+       next.google_uid !== caller.uid ||
+       caller.googleProvider !== true ||
+       caller.emailVerified !== true ||
+       String(next.google_email ?? '').trim().toLowerCase() !==
+         String(caller.email ?? '').trim().toLowerCase() ||
+       next.email_verified !== true)) {
+    return false;
+  }
   if (current && String(current.role ?? caller.role) !== caller.role) {
     return false;
   }
@@ -808,6 +827,54 @@ function collectValueUpdates(before, after, path, updates) {
     return;
   }
   updates[path] = after ?? null;
+}
+
+const merchantReferenceFields = new Set([
+  'merchant_id',
+  'merchantId',
+  'profile_id',
+  'profileId',
+  'merchant_profile_id',
+  'merchantProfileId',
+  'owner_id',
+  'ownerId',
+]);
+
+function replaceMerchantReferences(value, sourceMerchantId, targetMerchantId) {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      replaceMerchantReferences(item, sourceMerchantId, targetMerchantId)
+    );
+  }
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, child]) => [
+    key,
+    merchantReferenceFields.has(key) &&
+        String(child ?? '') === sourceMerchantId
+      ? targetMerchantId
+      : replaceMerchantReferences(child, sourceMerchantId, targetMerchantId),
+  ]));
+}
+
+function countMerchantReferences(value, merchantId) {
+  if (Array.isArray(value)) {
+    return value.reduce(
+      (count, item) => count + countMerchantReferences(item, merchantId),
+      0,
+    );
+  }
+  if (!value || typeof value !== 'object') return 0;
+  const entries = Object.entries(value);
+  if (entries.some(([key, child]) =>
+    merchantReferenceFields.has(key) &&
+    String(child ?? '') === merchantId
+  )) {
+    return 1;
+  }
+  return entries.reduce(
+    (count, [, child]) => count + countMerchantReferences(child, merchantId),
+    0,
+  );
 }
 
 function validOrderWrite(path, caller, current, next) {
@@ -1923,7 +1990,13 @@ function createDatabaseRouter({
       uid: token.uid,
       role,
       profileId,
+      claimedProfileId,
       emailVerified: token.email_verified === true,
+      email: token.email,
+      otpSignup: token.otp_signup === true,
+      googleProvider: token.firebase?.sign_in_provider === 'google.com' ||
+        (Array.isArray(token.firebase?.identities?.['google.com']) &&
+          token.firebase.identities['google.com'].length > 0),
     };
   }
 
@@ -2297,6 +2370,188 @@ function createDatabaseRouter({
       );
       return res.status(500).json({
         error_code: 'merchant_withdrawal_request_failed',
+      });
+    }
+  });
+
+  router.post('/merchant-transfer', async (req, res) => {
+    let caller;
+    try {
+      caller = await getCaller(req);
+    } catch {
+      return res.status(401).json({ error_code: 'invalid_authentication' });
+    }
+    if (!caller) {
+      return res.status(401).json({ error_code: 'authentication_required' });
+    }
+    if (!isAdmin(caller)) {
+      return res.status(403).json({ error_code: 'admin_required' });
+    }
+
+    const sourceMerchantId = String(req.body?.source_merchant_id ?? '').trim();
+    const targetMerchantId = String(req.body?.target_merchant_id ?? '').trim();
+    if (
+      !/^[A-Za-z0-9_-]{1,128}$/.test(sourceMerchantId) ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(targetMerchantId)
+    ) {
+      return res.status(400).json({ error_code: 'invalid_merchant_id' });
+    }
+    if (sourceMerchantId === targetMerchantId) {
+      return res.status(400).json({ error_code: 'same_merchant' });
+    }
+
+    let searchUpdatedProductIds = [];
+    let transferCommitted = false;
+    try {
+      const db = database();
+      const [sourceSnapshot, targetSnapshot] = await Promise.all([
+        db.ref(`profiles/${sourceMerchantId}`).once('value'),
+        db.ref(`profiles/${targetMerchantId}`).once('value'),
+      ]);
+      const sourceMerchant = sourceSnapshot.val();
+      const targetMerchant = targetSnapshot.val();
+      if (String(sourceMerchant?.role ?? '').toLowerCase() !== 'merchant') {
+        return res.status(404).json({ error_code: 'source_merchant_not_found' });
+      }
+      if (String(targetMerchant?.role ?? '').toLowerCase() !== 'merchant') {
+        return res.status(404).json({ error_code: 'target_merchant_not_found' });
+      }
+      if (targetMerchant.is_archived === true) {
+        return res.status(409).json({ error_code: 'target_merchant_archived' });
+      }
+
+      const transferableRoots = [
+        'customers',
+        'deliveries',
+        'delivery_updates',
+        'notifications',
+        'orders',
+        'payment_proofs',
+        'payments',
+        'product_ratings',
+        'products',
+        'promotions',
+        'refund_requests',
+        'support_requests',
+      ];
+      const snapshots = await Promise.all([
+        ...transferableRoots.map((root) => db.ref(root).once('value')),
+        db.ref('merchant_withdrawal_requests').once('value'),
+        db.ref('merchant_withdrawals').once('value'),
+      ]);
+      const updates = {};
+      const transferredCounts = {};
+
+      for (let index = 0; index < transferableRoots.length; index += 1) {
+        const root = transferableRoots[index];
+        const value = snapshots[index].val();
+        if (!value || typeof value !== 'object') continue;
+        const next = replaceMerchantReferences(
+          value,
+          sourceMerchantId,
+          targetMerchantId,
+        );
+        transferredCounts[root] = countMerchantReferences(
+          value,
+          sourceMerchantId,
+        );
+        collectValueUpdates(value, next, root, updates);
+      }
+
+      const withdrawalRequests =
+        snapshots[transferableRoots.length].val() ?? {};
+      if (withdrawalRequests && typeof withdrawalRequests === 'object') {
+        const nextRequests = replaceMerchantReferences(
+          withdrawalRequests,
+          sourceMerchantId,
+          targetMerchantId,
+        );
+        transferredCounts.merchant_withdrawal_requests =
+          countMerchantReferences(withdrawalRequests, sourceMerchantId);
+        collectValueUpdates(
+          withdrawalRequests,
+          nextRequests,
+          'merchant_withdrawal_requests',
+          updates,
+        );
+      }
+
+      const withdrawalsRoot =
+        snapshots[transferableRoots.length + 1].val() ?? {};
+      const sourceWithdrawals = withdrawalsRoot[sourceMerchantId] ?? {};
+      const targetWithdrawals = withdrawalsRoot[targetMerchantId] ?? {};
+      if (
+        sourceWithdrawals &&
+        (typeof sourceWithdrawals !== 'object' ||
+          Array.isArray(sourceWithdrawals)) ||
+        targetWithdrawals &&
+        (typeof targetWithdrawals !== 'object' ||
+          Array.isArray(targetWithdrawals))
+      ) {
+        return res.status(409).json({
+          error_code: 'merchant_transfer_conflict',
+        });
+      }
+      const withdrawalEntries = Object.entries(sourceWithdrawals);
+      if (withdrawalEntries.some(([requestId]) =>
+        Object.prototype.hasOwnProperty.call(targetWithdrawals, requestId)
+      )) {
+        return res.status(409).json({
+          error_code: 'merchant_transfer_conflict',
+        });
+      }
+      for (const [requestId, request] of withdrawalEntries) {
+        updates[
+          `merchant_withdrawals/${targetMerchantId}/${requestId}`
+        ] = replaceMerchantReferences(
+          request,
+          sourceMerchantId,
+          targetMerchantId,
+        );
+      }
+      if (withdrawalEntries.length > 0) {
+        updates[`merchant_withdrawals/${sourceMerchantId}`] = null;
+      }
+      transferredCounts.merchant_withdrawals = withdrawalEntries.length;
+
+      searchUpdatedProductIds = await updateMerchantSearchReferences(
+        sourceMerchantId,
+        targetMerchantId,
+      );
+      if (Object.keys(updates).length > 0) {
+        await db.ref().update(updates);
+      }
+      transferCommitted = true;
+      const totalTransferred = Object.values(transferredCounts)
+        .reduce((total, count) => total + count, 0);
+      return res.json({
+        success: true,
+        source_merchant_id: sourceMerchantId,
+        target_merchant_id: targetMerchantId,
+        transferred_counts: transferredCounts,
+        total_transferred: totalTransferred,
+      });
+    } catch (error) {
+      if (!transferCommitted && searchUpdatedProductIds.length > 0) {
+        try {
+          await restoreMerchantSearchReferences(
+            targetMerchantId,
+            sourceMerchantId,
+            searchUpdatedProductIds,
+          );
+        } catch (restoreError) {
+          console.error(
+            'Merchant transfer search rollback failed:',
+            restoreError.code ?? 'unknown',
+          );
+        }
+      }
+      console.error(
+        'Merchant data transfer failed:',
+        error.code ?? error.name ?? 'unknown',
+      );
+      return res.status(500).json({
+        error_code: 'merchant_transfer_failed',
       });
     }
   });

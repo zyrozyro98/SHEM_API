@@ -58,14 +58,19 @@ function createDatabase(initial = {}) {
   };
 }
 
-async function startDatabaseApp({ initial = {}, users = {} } = {}) {
+async function startDatabaseApp({
+  initial = {},
+  users = {},
+  updateMerchantSearchReferences = async () => [],
+  restoreMerchantSearchReferences = async () => {},
+} = {}) {
   const store = createDatabase(initial);
   const app = express();
   app.use(express.json());
   app.use('/database', createDatabaseRouter({
     database: () => store,
-    updateMerchantSearchReferences: async () => [],
-    restoreMerchantSearchReferences: async () => {},
+    updateMerchantSearchReferences,
+    restoreMerchantSearchReferences,
     verifyIdToken: async (token) => {
       if (!users[token]) throw new Error('Invalid token');
       return users[token];
@@ -92,6 +97,28 @@ async function request(server, path, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+    },
+  );
+  return { status: response.status, body: await response.json() };
+}
+
+async function merchantTransferRequest(server, {
+  token = 'admin-token',
+  sourceMerchantId = 'merchant-source',
+  targetMerchantId = 'merchant-target',
+} = {}) {
+  const response = await fetch(
+    `http://127.0.0.1:${server.address().port}/database/merchant-transfer`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        source_merchant_id: sourceMerchantId,
+        target_merchant_id: targetMerchantId,
+      }),
     },
   );
   return { status: response.status, body: await response.json() };
@@ -262,6 +289,221 @@ test('phone migration preserves UID and moves customer data and references', asy
   }
 });
 
+test('admin merchant transfer moves operational and financial records safely', async () => {
+  const sourceId = 'merchant-source';
+  const targetId = 'merchant-target';
+  let searchUpdate;
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'admin-profile': {
+          id: 'admin-profile',
+          role: 'admin',
+          auth_uid: 'admin-uid',
+        },
+        [sourceId]: {
+          id: sourceId,
+          role: 'merchant',
+          auth_uid: 'source-uid',
+          shop_name: 'Source Store',
+        },
+        [targetId]: {
+          id: targetId,
+          role: 'merchant',
+          auth_uid: 'target-uid',
+          shop_name: 'Target Store',
+        },
+      },
+      products: {
+        product1: { id: 'product1', merchant_id: sourceId },
+        product2: { id: 'product2', merchant_id: targetId },
+      },
+      promotions: {
+        promotion1: { id: 'promotion1', merchant_id: sourceId },
+      },
+      orders: {
+        order1: {
+          id: 'order1',
+          merchant_id: sourceId,
+          items: [{ product_id: 'product1', merchant_id: sourceId }],
+        },
+      },
+      customers: {
+        customer1: {
+          orders: {
+            order1: {
+              items: [{ product_id: 'product1', merchant_id: sourceId }],
+            },
+          },
+        },
+      },
+      notifications: {
+        sourceNotice: {
+          profile_id: sourceId,
+          recipient_role: 'merchant',
+          order_id: 'order1',
+        },
+      },
+      payments: {
+        payment1: { order_id: 'order1', merchant_id: sourceId },
+      },
+      payment_proofs: {
+        proof1: { order_id: 'order1', merchant_id: sourceId },
+      },
+      product_ratings: {
+        product1: { merchant_id: sourceId, rating: 5 },
+      },
+      refund_requests: {
+        refund1: { order_id: 'order1', merchant_id: sourceId },
+      },
+      support_requests: {
+        support1: { merchant_id: sourceId },
+      },
+      merchant_withdrawal_requests: {
+        withdrawal1: {
+          id: 'withdrawal1',
+          merchant_id: sourceId,
+          status: 'pending',
+        },
+      },
+      merchant_withdrawals: {
+        [sourceId]: {
+          withdrawal1: {
+            id: 'withdrawal1',
+            merchant_id: sourceId,
+            status: 'pending',
+          },
+        },
+        [targetId]: {
+          existingWithdrawal: {
+            id: 'existingWithdrawal',
+            merchant_id: targetId,
+            status: 'paid',
+          },
+        },
+      },
+    },
+    users: {
+      'admin-token': {
+        uid: 'admin-uid',
+        profile_id: 'admin-profile',
+        role: 'admin',
+      },
+      'source-token': {
+        uid: 'source-uid',
+        profile_id: sourceId,
+        role: 'merchant',
+      },
+    },
+    updateMerchantSearchReferences: async (...args) => {
+      searchUpdate = args;
+      return ['product1'];
+    },
+  });
+
+  try {
+    const result = await merchantTransferRequest(server, {
+      sourceMerchantId: sourceId,
+      targetMerchantId: targetId,
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(result.body.success, true);
+    assert.deepEqual(searchUpdate, [sourceId, targetId]);
+    assert.equal(store.values.profiles[sourceId].auth_uid, 'source-uid');
+    assert.equal(store.values.profiles[targetId].auth_uid, 'target-uid');
+    assert.equal(store.values.products.product1.merchant_id, targetId);
+    assert.equal(store.values.products.product2.merchant_id, targetId);
+    assert.equal(store.values.promotions.promotion1.merchant_id, targetId);
+    assert.equal(store.values.orders.order1.merchant_id, targetId);
+    assert.equal(
+      store.values.customers.customer1.orders.order1.items[0].merchant_id,
+      targetId,
+    );
+    assert.equal(store.values.notifications.sourceNotice.profile_id, targetId);
+    assert.equal(store.values.payments.payment1.merchant_id, targetId);
+    assert.equal(store.values.payment_proofs.proof1.merchant_id, targetId);
+    assert.equal(store.values.refund_requests.refund1.merchant_id, targetId);
+    assert.equal(store.values.support_requests.support1.merchant_id, targetId);
+    assert.equal(
+      store.values.merchant_withdrawal_requests.withdrawal1.merchant_id,
+      targetId,
+    );
+    assert.equal(store.values.merchant_withdrawals[sourceId], undefined);
+    assert.equal(
+      store.values.merchant_withdrawals[targetId].withdrawal1.merchant_id,
+      targetId,
+    );
+    assert.equal(
+      store.values.merchant_withdrawals[targetId].existingWithdrawal.status,
+      'paid',
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('merchant transfer is admin-only and does not overwrite withdrawal records', async () => {
+  const sourceId = 'merchant-source';
+  const targetId = 'merchant-target';
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'admin-profile': {
+          id: 'admin-profile',
+          role: 'admin',
+          auth_uid: 'admin-uid',
+        },
+        [sourceId]: { id: sourceId, role: 'merchant', auth_uid: 'source-uid' },
+        [targetId]: { id: targetId, role: 'merchant', auth_uid: 'target-uid' },
+      },
+      products: {
+        product1: { id: 'product1', merchant_id: sourceId },
+      },
+      merchant_withdrawals: {
+        [sourceId]: { request1: { id: 'request1', merchant_id: sourceId } },
+        [targetId]: { request1: { id: 'request1', merchant_id: targetId } },
+      },
+    },
+    users: {
+      'admin-token': {
+        uid: 'admin-uid',
+        profile_id: 'admin-profile',
+        role: 'admin',
+      },
+      'source-token': {
+        uid: 'source-uid',
+        profile_id: sourceId,
+        role: 'merchant',
+      },
+    },
+  });
+
+  try {
+    const denied = await merchantTransferRequest(server, {
+      token: 'source-token',
+      sourceMerchantId: sourceId,
+      targetMerchantId: targetId,
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.error_code, 'admin_required');
+
+    const conflict = await merchantTransferRequest(server, {
+      sourceMerchantId: sourceId,
+      targetMerchantId: targetId,
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error_code, 'merchant_transfer_conflict');
+    assert.equal(store.values.products.product1.merchant_id, sourceId);
+    assert.equal(
+      store.values.merchant_withdrawals[sourceId].request1.merchant_id,
+      sourceId,
+    );
+  } finally {
+    server.close();
+  }
+});
+
 test('verified signup with a released phone may create a profile using a fresh UID', async () => {
   const phoneKey = '967771111111';
   const uid = '5f4dcc3b5aa765d61d8327deb882cf99';
@@ -294,6 +536,98 @@ test('verified signup with a released phone may create a profile using a fresh U
 
     assert.equal(result.status, 200);
     assert.equal(store.values.profiles[phoneKey].auth_uid, uid);
+  } finally {
+    server.close();
+  }
+});
+
+test('Google profile creation requires the verified Google identity in the token', async () => {
+  const phoneKey = '967771111111';
+  const uid = 'google-auth-uid';
+  const { server, store } = await startDatabaseApp({
+    users: {
+      'google-signup-token': {
+        uid,
+        profile_id: phoneKey,
+        role: 'customer',
+        otp_signup: true,
+        email: 'google@example.com',
+        email_verified: true,
+        firebase: {
+          sign_in_provider: 'custom',
+          identities: { 'google.com': ['google-subject'] },
+        },
+      },
+    },
+  });
+
+  try {
+    const result = await request(server, `profiles/${phoneKey}`, {
+      method: 'PUT',
+      token: 'google-signup-token',
+      body: {
+        id: phoneKey,
+        full_name: 'Customer',
+        phone: '+967771111111',
+        role: 'customer',
+        auth_uid: uid,
+        auth_provider: 'google',
+        google_uid: uid,
+        google_email: 'google@example.com',
+        email_verified: true,
+        is_verified: false,
+        created_at: new Date().toISOString(),
+      },
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(store.values.profiles[phoneKey].google_uid, uid);
+  } finally {
+    server.close();
+  }
+});
+
+test('a verified signup UID cannot create another phone profile', async () => {
+  const firstPhoneKey = '967771111111';
+  const secondPhoneKey = '967772222222';
+  const uid = 'same-auth-uid';
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        [firstPhoneKey]: {
+          id: firstPhoneKey,
+          phone: '+967771111111',
+          role: 'customer',
+          auth_uid: uid,
+        },
+      },
+    },
+    users: {
+      'signup-token': {
+        uid,
+        profile_id: firstPhoneKey,
+        role: 'customer',
+        otp_signup: true,
+      },
+    },
+  });
+
+  try {
+    const result = await request(server, `profiles/${secondPhoneKey}`, {
+      method: 'PUT',
+      token: 'signup-token',
+      body: {
+        id: secondPhoneKey,
+        full_name: 'Duplicate',
+        phone: '+967772222222',
+        role: 'customer',
+        auth_uid: uid,
+        is_verified: false,
+      },
+    });
+
+    assert.equal(result.status, 403);
+    assert.equal(store.values.profiles[secondPhoneKey], undefined);
   } finally {
     server.close();
   }
@@ -1122,7 +1456,7 @@ test('database gateway rejects stale or forged role claims', async () => {
   }
 });
 
-test('Firebase users without custom claims can create their own customer profile', async () => {
+test('Firebase users without verified signup claims cannot create a profile', async () => {
   const { server, store } = await startDatabaseApp({
     users: { 'google-token': { uid: 'google-uid' } },
   });
@@ -1140,8 +1474,8 @@ test('Firebase users without custom claims can create their own customer profile
       },
     });
 
-    assert.equal(result.status, 200);
-    assert.equal(store.values.profiles['google-uid'].auth_uid, 'google-uid');
+    assert.equal(result.status, 403);
+    assert.equal(store.values.profiles?.['google-uid'], undefined);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

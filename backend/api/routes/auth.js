@@ -164,6 +164,22 @@ function createFirebaseDependencies() {
       .ref(`auth_index/${uid}`).once('value');
     return snapshot.val() ?? {};
   };
+  const findProfileByVerifiedEmail = async (email) => {
+    const normalizedEmail = String(email ?? '').trim().toLowerCase();
+    if (!normalizedEmail) return null;
+    const snapshot = await getFirebaseDatabase()
+      .ref('profiles').once('value');
+    const profiles = snapshot.val();
+    if (!profiles || typeof profiles !== 'object') return null;
+    for (const [profileId, profile] of Object.entries(profiles)) {
+      const emails = [profile?.google_email, profile?.email]
+        .map((value) => String(value ?? '').trim().toLowerCase());
+      if (emails.includes(normalizedEmail)) {
+        return { profileId, profile };
+      }
+    }
+    return null;
+  };
 
   return {
     readProfile,
@@ -199,6 +215,7 @@ function createFirebaseDependencies() {
       }
       return { profileId, profile, authIndex };
     },
+    findProfileByVerifiedEmail,
     syncAuthIndex: (uid, profileId, profile) =>
       getFirebaseDatabase().ref(`auth_index/${uid}`).update({
         phone: profile.phone ?? null,
@@ -239,6 +256,7 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     createCustomToken,
     verifyIdToken,
     resolveProfile,
+    findProfileByVerifiedEmail = async () => null,
     syncAuthIndex,
     storePhoneChangeVerification = async () => {},
     syncVerifiedEmail = async () => {},
@@ -378,6 +396,8 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       const phone = normalizePhone(req.body?.phone ?? '');
       const phoneKey = normalizeYemenPhoneKey(phone);
       const otp = String(req.body?.otp ?? '').replace(/\D/g, '');
+      const forSignup = req.body?.for_signup === true;
+      const forGoogleSignup = req.body?.for_google_signup === true;
       const updatePhone = req.body?.update_phone_on_current_user === true;
 
       if (!phone || !phoneKey) {
@@ -393,12 +413,74 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
           error: 'رمز التحقق غير صحيح',
         });
       }
+      if (forGoogleSignup && !forSignup) {
+        return res.status(400).json({ error_code: 'invalid_signup_mode' });
+      }
+
+      let signupUser = null;
+      if (forSignup) {
+        const authorization = req.headers.authorization ?? '';
+        const match = /^Bearer\s+(.+)$/i.exec(authorization);
+        if (forGoogleSignup && !match) {
+          return res.status(401).json({
+            error_code: 'google_signup_authentication_required',
+          });
+        }
+        if (match) {
+          try {
+            signupUser = await verifyIdToken(match[1]);
+          } catch {
+            return res.status(401).json({
+              error_code: 'invalid_authentication',
+            });
+          }
+          const { profile: linkedProfile } = await resolveProfile(
+            signupUser.uid,
+            signupUser,
+          );
+          if (linkedProfile) {
+            return res.status(409).json({ error_code: 'account_exists' });
+          }
+          const isGoogleProvider =
+            signupUser.firebase?.sign_in_provider === 'google.com' ||
+            (Array.isArray(signupUser.firebase?.identities?.['google.com']) &&
+              signupUser.firebase.identities['google.com'].length > 0);
+          if (forGoogleSignup) {
+            if (!isGoogleProvider || signupUser.email_verified !== true ||
+                !String(signupUser.email ?? '').trim()) {
+              return res.status(403).json({
+                error_code: 'google_signup_requires_verified_email',
+              });
+            }
+            if (await findProfileByVerifiedEmail(signupUser.email)) {
+              return res.status(409).json({
+                error_code: 'google_account_link_required',
+              });
+            }
+          } else if (signupUser.otp_signup !== true ||
+              signupUser.otp_verified !== true) {
+            return res.status(403).json({
+              error_code: 'signup_session_invalid',
+            });
+          }
+        }
+      }
 
       const phoneChange = updatePhone
         ? await resolvePhoneChange(req, phone)
         : null;
       if (phoneChange?.error) {
         return sendPhoneChangeError(res, phoneChange.error);
+      }
+      let profile = null;
+      if (forSignup) {
+        profile = await readProfile(phoneKey);
+        if (profile) {
+          return res.status(409).json({
+            error_code: 'account_exists',
+            error: 'رقم الهاتف مسجل مسبقاً. سجّل الدخول إلى حسابك.',
+          });
+        }
       }
       await verifyWhatsAppOtp(phone, otp);
       if (phoneChange) {
@@ -420,15 +502,18 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         });
       }
 
-      const profile = await readProfile(phoneKey);
-      const isNewSignup = req.body?.for_signup === true && !profile;
+      profile = await readProfile(phoneKey);
+      if (forSignup && profile) {
+        return res.status(409).json({ error_code: 'account_exists' });
+      }
+      const isNewSignup = forSignup;
       const uid = isNewSignup
-        ? crypto.randomBytes(16).toString('hex')
+        ? signupUser?.uid || crypto.randomBytes(16).toString('hex')
         : String(
           profile?.auth_uid || profile?.authUid || profile?.id || phoneKey,
         ).trim();
       const customToken = await createCustomToken(uid, {
-        profile_id: String(profile?.id ?? phoneKey),
+        profile_id: String(isNewSignup ? phoneKey : profile?.id ?? phoneKey),
         role: String(profile?.role ?? 'customer').trim().toLowerCase(),
         otp_verified: true,
         ...(isNewSignup ? { otp_signup: true } : {}),
@@ -438,7 +523,7 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         message: 'تم التحقق من رقم الهاتف بنجاح',
         phone,
         custom_token: customToken,
-        user: { phone },
+        user: { phone, uid },
       });
 
     } catch (error) {
@@ -483,6 +568,18 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       const user = await verifyIdToken(match[1]);
       const { profileId, profile } = await resolveProfile(user.uid, user);
       if (!profile || !profileId) {
+        const isGoogleProvider =
+          user.firebase?.sign_in_provider === 'google.com' ||
+          (Array.isArray(user.firebase?.identities?.['google.com']) &&
+            user.firebase.identities['google.com'].length > 0);
+        const verifiedEmail = String(user.email ?? '').trim().toLowerCase();
+        if (isGoogleProvider && user.email_verified === true &&
+            verifiedEmail &&
+            await findProfileByVerifiedEmail(verifiedEmail)) {
+          return res.status(409).json({
+            error_code: 'google_account_link_required',
+          });
+        }
         return res.status(404).json({ error_code: 'account_not_found' });
       }
 

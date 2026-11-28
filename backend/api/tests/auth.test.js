@@ -295,6 +295,113 @@ test('signup OTP creates a new Firebase UID independent of the phone number', as
   }
 });
 
+test('Google signup keeps its Firebase UID through phone verification', async () => {
+  const originalFetch = global.fetch;
+  const originalApiUrl = process.env.WAWP_API_URL;
+  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
+  const originalToken = process.env.WAWP_ACCESS_TOKEN;
+  process.env.WAWP_API_URL = 'https://api.wawp.net';
+  process.env.WAWP_INSTANCE_ID = 'demo-instance';
+  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
+  global.fetch = async (url, options) => {
+    if (!String(url).includes('api.wawp.net')) {
+      return originalFetch(url, options);
+    }
+    return new Response(JSON.stringify({ code: 'success' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const googleUid = 'verified-google-uid';
+  let tokenRequest;
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: googleUid,
+      email: 'google@example.com',
+      email_verified: true,
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+    createCustomToken: async (uid, claims) => {
+      tokenRequest = { uid, claims };
+      return 'google-signup-token';
+    },
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/verify-otp`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer google-id-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          phone: '+967771234567',
+          otp: '123456',
+          for_signup: true,
+          for_google_signup: true,
+        }),
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(result.custom_token, 'google-signup-token');
+    assert.equal(result.user.uid, googleUid);
+    assert.equal(tokenRequest.uid, googleUid);
+    assert.equal(tokenRequest.claims.profile_id, '967771234567');
+    assert.equal(tokenRequest.claims.otp_signup, true);
+  } finally {
+    server.close();
+    global.fetch = originalFetch;
+    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
+    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
+    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+  }
+});
+
+test('Google signup refuses an email already used by another profile', async () => {
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'new-google-uid',
+      email: 'existing@example.com',
+      email_verified: true,
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+    findProfileByVerifiedEmail: async () => ({
+      profileId: 'existing-phone-key',
+      profile: { auth_uid: 'existing-uid' },
+    }),
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/verify-otp`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer google-id-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          phone: '+967771234567',
+          otp: '123456',
+          for_signup: true,
+          for_google_signup: true,
+        }),
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 409);
+    assert.equal(result.error_code, 'google_account_link_required');
+  } finally {
+    server.close();
+  }
+});
+
 test('phone-change OTP stores a short-lived proof bound to the signed-in profile', async () => {
   const originalFetch = global.fetch;
   const originalApiUrl = process.env.WAWP_API_URL;
@@ -553,6 +660,38 @@ test('session sync grants claims only for a profile linked to the Firebase UID',
       'linked-user',
       { profile_id: 'merchant-profile', role: 'merchant' },
     ]);
+  } finally {
+    server.close();
+  }
+});
+
+test('Google session sync rejects an email owned by an unlinked profile', async () => {
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'unlinked-google-uid',
+      email: 'existing@example.com',
+      email_verified: true,
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+    resolveProfile: async () => ({ profileId: '', profile: null }),
+    findProfileByVerifiedEmail: async () => ({
+      profileId: 'existing-phone-key',
+      profile: { auth_uid: 'phone-account-uid' },
+    }),
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/sync-session`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer google-id-token' },
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 409);
+    assert.equal(result.error_code, 'google_account_link_required');
   } finally {
     server.close();
   }
