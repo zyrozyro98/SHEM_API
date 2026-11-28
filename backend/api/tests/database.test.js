@@ -394,6 +394,11 @@ test('admin merchant transfer moves operational and financial records safely', a
         profile_id: sourceId,
         role: 'merchant',
       },
+      'target-token': {
+        uid: 'target-uid',
+        profile_id: targetId,
+        role: 'merchant',
+      },
     },
     updateMerchantSearchReferences: async (...args) => {
       searchUpdate = args;
@@ -438,6 +443,21 @@ test('admin merchant transfer moves operational and financial records safely', a
       store.values.merchant_withdrawals[targetId].existingWithdrawal.status,
       'paid',
     );
+
+    const targetOrders = await request(server, 'orders', {
+      token: 'target-token',
+    });
+    const sourceOrders = await request(server, 'orders', {
+      token: 'source-token',
+    });
+    const targetProducts = await request(server, 'products', {
+      token: 'target-token',
+    });
+
+    assert.equal(targetOrders.status, 200);
+    assert.equal(targetOrders.body.order1.merchant_id, targetId);
+    assert.deepEqual(sourceOrders.body, {});
+    assert.equal(targetProducts.body.product1.merchant_id, targetId);
   } finally {
     server.close();
   }
@@ -1295,6 +1315,84 @@ test('notification recipients can only update their own read status', async () =
   }
 });
 
+test('notification actions use the authenticated recipient and preserve others',
+    async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+        },
+      },
+      auth_index: {
+        'uid-customer': { profile_id: 'customer-1', role: 'customer' },
+      },
+      notifications: {
+        'profile-notification': {
+          profile_id: 'customer-1',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+        'legacy-uid-notification': {
+          profile_id: 'old-profile-id',
+          user_id: 'uid-customer',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+        'other-notification': {
+          profile_id: 'customer-2',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/database`;
+  const send = async (path, method) => {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { Authorization: 'Bearer customer-token' },
+    });
+    return { status: response.status, body: await response.json() };
+  };
+
+  try {
+    const marked = await send(
+      '/notifications/legacy-uid-notification/read',
+      'PATCH',
+    );
+    assert.equal(marked.status, 200);
+    assert.equal(
+      store.values.notifications['legacy-uid-notification'].is_read,
+      true,
+    );
+    const markedOther = await send(
+      '/notifications/other-notification/read',
+      'PATCH',
+    );
+    assert.equal(markedOther.status, 404);
+    assert.equal(
+      store.values.notifications['other-notification'].is_read,
+      false,
+    );
+
+    const cleared = await send('/notifications', 'DELETE');
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.body.deleted_count, 2);
+    assert.equal(store.values.notifications['profile-notification'], undefined);
+    assert.equal(
+      store.values.notifications['legacy-uid-notification'],
+      undefined,
+    );
+    assert.ok(store.values.notifications['other-notification']);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('public product reads hide unpublished products and private fields', async () => {
   const { server } = await startDatabaseApp({
     initial: {
@@ -1515,6 +1613,37 @@ test('customer order reads are limited to their own orders and omit delivery sec
         status: 'new',
       },
     });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('merchant order reads return an empty map when no orders exist', async () => {
+  const { server } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'merchant-1': {
+          id: 'merchant-1',
+          role: 'merchant',
+          auth_uid: 'uid-merchant',
+        },
+      },
+    },
+    users: {
+      'merchant-token': {
+        uid: 'uid-merchant',
+        profile_id: 'merchant-1',
+        role: 'merchant',
+      },
+    },
+  });
+  try {
+    const result = await request(server, 'orders', {
+      token: 'merchant-token',
+    });
+
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, {});
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

@@ -199,6 +199,10 @@ test('verify-otp verifies the code with Wawp for the normalized phone number', a
 
   let tokenRequest;
   const server = await startAuthApp({
+    readProfile: async () => ({
+      id: 'stale-profile-id',
+      role: 'customer',
+    }),
     createCustomToken: async (uid, claims) => {
       tokenRequest = { uid, claims };
       return 'otp-custom-token';

@@ -96,6 +96,18 @@ function createFirebaseDependencies({
         .ref(`profiles/${phoneKey}`).once('value');
       return snapshot.val();
     },
+    resolveProfileByUid: async (uid) => {
+      const snapshot = await database().ref('profiles').once('value');
+      const profiles = snapshot.val();
+      if (!profiles || typeof profiles !== 'object') return null;
+      for (const [profileId, profile] of Object.entries(profiles)) {
+        const linkedUid = String(
+          profile?.auth_uid ?? profile?.authUid ?? '',
+        ).trim();
+        if (linkedUid === uid) return { profileId, profile };
+      }
+      return null;
+    },
     resolveProfile: async (uid, claims) => {
       const db = database();
       const authIndexSnapshot = await db.ref(`auth_index/${uid}`)
@@ -124,9 +136,10 @@ function createFirebaseDependencies({
         [`auth_index/${uid}`]: {
           phone: profile.phone ?? `+${phoneKey}`,
           email: profile.email ?? null,
-          profile_id: String(profile.id ?? phoneKey),
+          profile_id: phoneKey,
           role: String(profile.role ?? 'customer').trim().toLowerCase(),
         },
+        [`profiles/${phoneKey}/id`]: phoneKey,
       };
       if (!profile.auth_uid && !profile.authUid) {
         updates[`profiles/${phoneKey}/auth_uid`] = uid;
@@ -224,6 +237,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
   const failedSessions = new Map();
   const {
     readProfile,
+    resolveProfileByUid,
     createCustomToken,
     verifyIdToken,
     resolveProfile,
@@ -269,7 +283,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
       }
 
       const uid = String(
-        profile.auth_uid || profile.authUid || profile.id || phoneKey,
+        profile.auth_uid || profile.authUid || phoneKey,
       ).trim();
       if (!uid || uid.length > 128) {
         return res.status(401).json({ error_code: 'invalid_credentials' });
@@ -277,7 +291,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
 
       failedSessions.delete(attemptKey);
       const customToken = await createCustomToken(uid, {
-        profile_id: String(profile.id ?? phoneKey),
+        profile_id: phoneKey,
         role: String(profile.role ?? 'customer').trim().toLowerCase(),
         otp_verified: false,
       });
@@ -389,13 +403,19 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
 
       const profileId = String(session.profile_id ?? '').trim();
       const uid = String(session.uid ?? '').trim();
-      const profile = profileId ? await readProfile(profileId) : null;
+      let resolvedProfile = typeof resolveProfileByUid === 'function'
+        ? await resolveProfileByUid(uid)
+        : null;
+      let canonicalProfileId = String(resolvedProfile?.profileId ?? '').trim();
+      let profile = resolvedProfile?.profile ??
+        (profileId ? await readProfile(profileId) : null);
+      if (!canonicalProfileId && profile) canonicalProfileId = profileId;
       if (!profile || !uid) {
         return res.status(401).json({ error_code: 'account_not_found' });
       }
 
       const linkedUid = String(profile.auth_uid || profile.authUid || '').trim();
-      if (linkedUid && linkedUid !== uid && uid !== profileId) {
+      if (linkedUid && linkedUid !== uid && uid !== canonicalProfileId) {
         return res.status(401).json({
           error_code: 'invalid_switch_session',
           reason: 'account_identity_mismatch',
@@ -416,7 +436,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
 
       const role = String(profile.role ?? 'customer').trim().toLowerCase();
       const customToken = await createCustomToken(uid, {
-        profile_id: profileId,
+        profile_id: canonicalProfileId,
         role,
         otp_verified: false,
       });
@@ -424,11 +444,11 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
       return res.json({
         success: true,
         custom_token: customToken,
-        profile_id: profileId,
+        profile_id: canonicalProfileId,
         role,
         session_secret: sessionSecret,
         expires_at: new Date(Number(refreshed.expires_at_ms)).toISOString(),
-        profile: publicProfile(profile),
+        profile: { ...publicProfile(profile), id: canonicalProfileId },
       });
     } catch (error) {
       console.error('Persistent account session restore failed:',

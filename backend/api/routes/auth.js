@@ -188,40 +188,53 @@ function createFirebaseDependencies() {
     verifyIdToken: (token) => getFirebaseAuth().verifyIdToken(token),
     resolveProfile: async (uid, claims) => {
       const authIndex = await readAuthIndex(uid);
-      let profileId = String(claims.profile_id ?? '').trim();
-      let profile = profileId ? await readProfile(profileId) : null;
-      if (profile) return { profileId, profile, authIndex };
+      const indexedProfileId = String(authIndex.profile_id ?? '').trim();
+      const candidates = [
+        indexedProfileId,
+        normalizeYemenPhoneKey(authIndex.phone),
+        uid,
+        claims.profile_id,
+      ].map((value) => String(value ?? '').trim()).filter(Boolean);
+      for (const profileId of [...new Set(candidates)]) {
+        const profile = await readProfile(profileId);
+        if (!profile) continue;
+        const linkedUid = String(
+          profile.auth_uid ?? profile.authUid ?? '',
+        ).trim();
+        if (
+          linkedUid === uid ||
+          (!linkedUid &&
+            (profileId === uid || indexedProfileId === profileId))
+        ) {
+          return { profileId, profile, authIndex };
+        }
+      }
 
-      profileId = String(authIndex.profile_id ?? '').trim() ||
-        normalizeYemenPhoneKey(authIndex.phone) || uid;
-      profile = await readProfile(profileId);
-      if (!profile) {
-        const profilesSnapshot = await getFirebaseDatabase()
-          .ref('profiles')
-          .once('value');
-        const profiles = profilesSnapshot.val();
-        if (profiles && typeof profiles === 'object') {
-          for (const [candidateId, candidate] of Object.entries(profiles)) {
-            const linkedUid = String(
-              candidate?.auth_uid ?? candidate?.authUid ?? '',
-            ).trim();
-            if (linkedUid === uid) {
-              profileId = candidateId;
-              profile = candidate;
-              break;
-            }
+      const profilesSnapshot = await getFirebaseDatabase()
+        .ref('profiles')
+        .once('value');
+      const profiles = profilesSnapshot.val();
+      if (profiles && typeof profiles === 'object') {
+        for (const [profileId, profile] of Object.entries(profiles)) {
+          const linkedUid = String(
+            profile?.auth_uid ?? profile?.authUid ?? '',
+          ).trim();
+          if (linkedUid === uid) {
+            return { profileId, profile, authIndex };
           }
         }
       }
-      return { profileId, profile, authIndex };
+      return { profileId: '', profile: null, authIndex };
     },
     findProfileByVerifiedEmail,
     syncAuthIndex: (uid, profileId, profile) =>
-      getFirebaseDatabase().ref(`auth_index/${uid}`).update({
-        phone: profile.phone ?? null,
-        email: profile.email ?? null,
-        profile_id: profileId,
-        role: String(profile.role ?? 'customer').trim().toLowerCase(),
+      getFirebaseDatabase().ref().update({
+        [`auth_index/${uid}/phone`]: profile.phone ?? null,
+        [`auth_index/${uid}/email`]: profile.email ?? null,
+        [`auth_index/${uid}/profile_id`]: profileId,
+        [`auth_index/${uid}/role`]:
+          String(profile.role ?? 'customer').trim().toLowerCase(),
+        [`profiles/${profileId}/id`]: profileId,
       }),
     storePhoneChangeVerification: (uid, verification) =>
       getFirebaseDatabase()
@@ -510,10 +523,10 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       const uid = isNewSignup
         ? signupUser?.uid || crypto.randomBytes(16).toString('hex')
         : String(
-          profile?.auth_uid || profile?.authUid || profile?.id || phoneKey,
+          profile?.auth_uid || profile?.authUid || phoneKey,
         ).trim();
       const customToken = await createCustomToken(uid, {
-        profile_id: String(isNewSignup ? phoneKey : profile?.id ?? phoneKey),
+        profile_id: phoneKey,
         role: String(profile?.role ?? 'customer').trim().toLowerCase(),
         otp_verified: true,
         ...(isNewSignup ? { otp_signup: true } : {}),

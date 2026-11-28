@@ -553,9 +553,10 @@ function canReadPrivatePath(path, caller, value) {
     case 'customers':
       return isOwnerPath(path, 'customers', caller.profileId);
     case 'orders':
-      if (parts.length === 1 && value && typeof value === 'object') {
+      if (parts.length === 1) {
+        const orders = value && typeof value === 'object' ? value : {};
         return Object.fromEntries(
-          Object.entries(value)
+          Object.entries(orders)
             .filter(([, order]) => orderBelongsToCaller(order, caller))
             .map(([id, order]) => [id, sanitizeOrder(order)]),
         );
@@ -3342,6 +3343,112 @@ function createDatabaseRouter({
         error.code ?? error.name ?? 'unknown',
       );
       return res.status(500).json({ error_code: 'checkout_failed' });
+    }
+  });
+
+  router.patch('/notifications/:notificationId/read', async (req, res) => {
+    let caller;
+    try {
+      caller = await getCaller(req);
+    } catch (error) {
+      console.error(
+        'Notification read authentication failed:',
+        error.code ?? error.message,
+      );
+      return res.status(401).json({ error_code: 'invalid_authentication' });
+    }
+    if (!caller) {
+      return res.status(401).json({
+        error_code: 'authentication_required',
+      });
+    }
+
+    const notificationId = String(req.params.notificationId ?? '').trim();
+    if (
+      !notificationId ||
+      notificationId.length > 128 ||
+      /[.#$\[\]\/\u0000-\u001f\u007f]/.test(notificationId)
+    ) {
+      return res.status(400).json({
+        error_code: 'invalid_notification_id',
+      });
+    }
+
+    try {
+      const result = await database()
+        .ref(`notifications/${notificationId}`)
+        .transaction((current) => {
+          if (!notificationBelongsToCaller(current, caller)) return;
+          return { ...current, is_read: true };
+        }, undefined, false);
+      if (!result.committed) {
+        return res.status(404).json({
+          error_code: 'notification_not_found',
+        });
+      }
+      return res.json({ success: true });
+    } catch (error) {
+      console.error(
+        'Notification read update failed:',
+        error.code ?? error.message,
+      );
+      return res.status(500).json({
+        error_code: 'notification_update_failed',
+      });
+    }
+  });
+
+  router.delete('/notifications', async (req, res) => {
+    let caller;
+    try {
+      caller = await getCaller(req);
+    } catch (error) {
+      console.error(
+        'Notification cleanup authentication failed:',
+        error.code ?? error.message,
+      );
+      return res.status(401).json({ error_code: 'invalid_authentication' });
+    }
+    if (!caller) {
+      return res.status(401).json({
+        error_code: 'authentication_required',
+      });
+    }
+
+    try {
+      let deletedCount = 0;
+      const result = await database().ref('notifications')
+        .transaction((current) => {
+          if (!current || typeof current !== 'object' ||
+              Array.isArray(current)) {
+            deletedCount = 0;
+            return current;
+          }
+          const next = { ...current };
+          deletedCount = 0;
+          for (const [notificationId, notification] of
+            Object.entries(current)) {
+            if (notificationBelongsToCaller(notification, caller)) {
+              delete next[notificationId];
+              deletedCount += 1;
+            }
+          }
+          return next;
+        }, undefined, false);
+      if (!result.committed) {
+        return res.status(500).json({
+          error_code: 'notification_cleanup_failed',
+        });
+      }
+      return res.json({ success: true, deleted_count: deletedCount });
+    } catch (error) {
+      console.error(
+        'Notification cleanup failed:',
+        error.code ?? error.message,
+      );
+      return res.status(500).json({
+        error_code: 'notification_cleanup_failed',
+      });
     }
   });
 

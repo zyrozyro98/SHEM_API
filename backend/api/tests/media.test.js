@@ -146,6 +146,7 @@ async function postSwitchSession({
   expired = false,
   refreshFails = false,
   attempts = 1,
+  staleProfileId = false,
 }) {
   const sessionId = '123e4567-e89b-12d3-a456-426614174000';
   const sessionSecret = 'a'.repeat(64);
@@ -153,14 +154,14 @@ async function postSwitchSession({
     .update(secret)
     .digest('hex');
   const profile = {
-    id: 'profile-1',
+    id: staleProfileId ? 'old-profile-id' : 'profile-1',
     auth_uid: 'user-1',
     role: 'merchant',
     full_name: 'Test Merchant',
   };
   const storedSession = {
     uid: 'user-1',
-    profile_id: 'profile-1',
+    profile_id: staleProfileId ? 'old-profile-id' : 'profile-1',
     secret_hash: hashSecret(sessionSecret),
     expires_at_ms: Date.now() + (expired ? -1_000 : 60_000),
     absolute_expires_at_ms: Date.now() + 60_000,
@@ -171,6 +172,10 @@ async function postSwitchSession({
   app.use('/media', require(mediaModulePath).createMediaRouter({
     readProfile: async (profileId) =>
       profileId === 'profile-1' ? profile : null,
+    resolveProfileByUid: async (uid) =>
+      staleProfileId && uid === 'user-1'
+        ? { profileId: 'profile-1', profile }
+        : null,
     resolveProfile: async () => ({ profileId: 'profile-1', profile }),
     createCustomToken: async (uid) => `custom-token-${uid}`,
     verifyIdToken: async (token) => {
@@ -222,6 +227,7 @@ async function postSwitchSession({
       ...responses[responses.length - 1],
       responses,
       calls,
+      profile,
       sessionId,
       sessionSecret,
       hashSecret,
@@ -237,7 +243,7 @@ function hashPassword(password) {
     .digest('hex');
 }
 
-async function postSession({ phone, password }) {
+async function postSession({ phone, password, profileId = '967771234567' }) {
   let linkedAccount;
   let customTokenClaims;
   const app = express();
@@ -245,7 +251,7 @@ async function postSession({ phone, password }) {
   app.use('/media', require(mediaModulePath).createMediaRouter({
     readProfile: async (phoneKey) => phoneKey === '967771234567'
       ? {
-          id: phoneKey,
+          id: profileId,
           password_hash: hashPassword('correct horse'),
           role: 'merchant',
         }
@@ -286,6 +292,18 @@ test('phone/password media session returns a Firebase custom token', async () =>
   const result = await postSession({
     phone: '٠٧٧١٢٣٤٥٦٧',
     password: 'correct horse',
+  });
+
+  test('phone/password media session uses the profile path as its canonical id', async () => {
+    const result = await postSession({
+      phone: '+967771234567',
+      password: 'correct horse',
+      profileId: 'stale-profile-id',
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(result.linkedAccount.uid, '967771234567');
+    assert.equal(result.customTokenClaims.profile_id, '967771234567');
   });
 
   assert.equal(result.status, 200);
@@ -338,6 +356,21 @@ test('restoring a saved account refreshes expiration without rotating its secret
       session_id: '123e4567-e89b-12d3-a456-426614174000',
       session_secret: 'a'.repeat(64),
     },
+  });
+
+  test('restoring a saved account resolves its canonical profile path', async () => {
+    const result = await postSwitchSession({
+      path: '/switch-sessions/restore',
+      body: {
+        session_id: '123e4567-e89b-12d3-a456-426614174000',
+        session_secret: 'a'.repeat(64),
+      },
+      staleProfileId: true,
+    });
+
+    assert.equal(result.responses[0].status, 200);
+    assert.equal(result.responses[0].body.profile_id, 'profile-1');
+    assert.equal(result.responses[0].body.profile.id, 'profile-1');
   });
 
   assert.equal(result.status, 200);
