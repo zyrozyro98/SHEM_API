@@ -40,6 +40,8 @@ function canonicalPhone(value) {
     digits = digits.slice(3);
   } else if (digits.startsWith('0') && digits.length === 10) {
     digits = digits.slice(1);
+  } else if (/^\d{9}$/.test(digits)) {
+    // Already in the Yemeni local-number form.
   }
   return digits;
 }
@@ -405,6 +407,7 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
         targetPhone.replace(/\D/g, ''),
       );
       const phoneIds = identitySet(targetPhone);
+
       const [
         notifications,
         authSwitchSessions,
@@ -452,6 +455,7 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           restoreUpdates[`notifications/${id}`] = value;
         }
       }
+
       for (const [id, value] of Object.entries(toObject(authSwitchSessions))) {
         const session = toObject(value);
         const sessionUid = String(session.uid ?? '').trim();
@@ -463,12 +467,14 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           restoreUpdates[`auth_switch_sessions/${id}`] = value;
         }
       }
+
       for (const [id, value] of Object.entries(toObject(refundRequests))) {
         if (refundBelongsToIdentity(value, identityIds, phoneIds)) {
           updates[`refund_requests/${id}`] = null;
           restoreUpdates[`refund_requests/${id}`] = value;
         }
       }
+
       for (const [id, value] of Object.entries(toObject(driverPreferences))) {
         if (identityIds.has(id) ||
             identityIds.has(String(toObject(value).profile_id ?? '').trim())) {
@@ -476,6 +482,7 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           restoreUpdates[`driver_preferences/${id}`] = value;
         }
       }
+
       for (const [productId, ratingsValue] of Object.entries(toObject(productRatings))) {
         const ratings = toObject(ratingsValue);
         for (const [ratingId, ratingValue] of Object.entries(ratings)) {
@@ -492,6 +499,7 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           }
         }
       }
+
       for (const [id, value] of Object.entries(toObject(deletionRequests))) {
         const request = toObject(value);
         if (phonesMatch(request.phone, targetPhone) &&
@@ -504,16 +512,22 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           restoreUpdates[`account_deletion_requests/${id}`] = value;
         }
       }
+
       if (targetRole === 'merchant') {
         for (const [id, value] of Object.entries(toObject(merchantWithdrawals))) {
-          if (identityIds.has(id)) {
+          const merchantId = String(
+            toObject(value).merchant_id ?? toObject(value).merchantId ?? id,
+          ).trim();
+          if (identityIds.has(merchantId)) {
             updates[`merchant_withdrawals/${id}`] = null;
             restoreUpdates[`merchant_withdrawals/${id}`] = value;
           }
         }
         for (const [id, value] of Object.entries(toObject(withdrawalRequests))) {
           const request = toObject(value);
-          const merchantId = String(request.merchant_id ?? request.merchantId ?? '').trim();
+          const merchantId = String(
+            request.merchant_id ?? request.merchantId ?? '',
+          ).trim();
           if (identityIds.has(merchantId)) {
             updates[`merchant_withdrawal_requests/${id}`] = null;
             restoreUpdates[`merchant_withdrawal_requests/${id}`] = value;

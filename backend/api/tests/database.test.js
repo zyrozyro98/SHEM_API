@@ -64,6 +64,8 @@ async function startDatabaseApp({ initial = {}, users = {} } = {}) {
   app.use(express.json());
   app.use('/database', createDatabaseRouter({
     database: () => store,
+    updateMerchantSearchReferences: async () => [],
+    restoreMerchantSearchReferences: async () => {},
     verifyIdToken: async (token) => {
       if (!users[token]) throw new Error('Invalid token');
       return users[token];
@@ -95,6 +97,24 @@ async function request(server, path, {
   return { status: response.status, body: await response.json() };
 }
 
+async function changePhoneRequest(server, {
+  token = 'phone-change-token',
+  phone = '+967772222222',
+} = {}) {
+  const response = await fetch(
+    `http://127.0.0.1:${server.address().port}/database/phone-change`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ phone }),
+    },
+  );
+  return { status: response.status, body: await response.json() };
+}
+
 async function createOrderRequest(server, {
   token,
   body,
@@ -111,6 +131,264 @@ async function createOrderRequest(server, {
   );
   return { status: response.status, body: await response.json() };
 }
+
+test('phone migration preserves UID and moves customer data and references', async () => {
+  const oldProfileId = '967771111111';
+  const newProfileId = '967772222222';
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        [oldProfileId]: {
+          id: oldProfileId,
+          phone: '+967771111111',
+          role: 'customer',
+          auth_uid: 'customer-auth-uid',
+        },
+      },
+      auth_index: {
+        'customer-auth-uid': {
+          profile_id: oldProfileId,
+          phone: '+967771111111',
+        },
+      },
+      phone_change_verifications: {
+        'customer-auth-uid': {
+          verification_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          uid: 'customer-auth-uid',
+          profile_id: oldProfileId,
+          phone: '+967772222222',
+          phone_key: newProfileId,
+          expires_at_ms: Date.now() + 60_000,
+        },
+      },
+      customers: {
+        [oldProfileId]: {
+          orders: {
+            order1: {
+              customer_id: oldProfileId,
+              customer_phone: '+967771111111',
+            },
+          },
+        },
+      },
+      orders: {
+        order1: { customer_id: oldProfileId },
+      },
+      notifications: {
+        notice1: { profile_id: oldProfileId, recipient_role: 'customer' },
+      },
+      product_ratings: {
+        product1: {
+          [oldProfileId]: {
+            customer_id: oldProfileId,
+            rating: 5,
+          },
+        },
+      },
+      auth_switch_sessions: {
+        session1: { uid: 'customer-auth-uid', profile_id: oldProfileId },
+      },
+    },
+    users: {
+      'phone-change-token': {
+        uid: 'customer-auth-uid',
+        profile_id: oldProfileId,
+        role: 'customer',
+      },
+      'signup-token': {
+        uid: 'new-customer-auth-uid',
+        profile_id: oldProfileId,
+        role: 'customer',
+        otp_signup: true,
+      },
+    },
+  });
+
+  try {
+    const result = await changePhoneRequest(server);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.profile.id, newProfileId);
+    assert.equal(result.body.profile.auth_uid, 'customer-auth-uid');
+    assert.equal(store.values.profiles[oldProfileId], undefined);
+    assert.equal(store.values.profiles[newProfileId].phone, '+967772222222');
+    assert.equal(
+      store.values.auth_index['customer-auth-uid'].profile_id,
+      newProfileId,
+    );
+    assert.equal(store.values.orders.order1.customer_id, newProfileId);
+    assert.equal(
+      store.values.customers[newProfileId].orders.order1.customer_phone,
+      '+967772222222',
+    );
+    assert.equal(store.values.customers[oldProfileId], undefined);
+    assert.equal(store.values.notifications.notice1.profile_id, newProfileId);
+    assert.equal(
+      store.values.product_ratings.product1[newProfileId].customer_id,
+      newProfileId,
+    );
+    assert.equal(
+      store.values.product_ratings.product1[oldProfileId],
+      undefined,
+    );
+    assert.equal(
+      store.values.auth_switch_sessions.session1.profile_id,
+      newProfileId,
+    );
+    assert.equal(
+      store.values.phone_change_verifications['customer-auth-uid'],
+      undefined,
+    );
+    const oldPhoneSignup = await request(
+      server,
+      `profiles/${oldProfileId}`,
+      {
+        method: 'PUT',
+        token: 'signup-token',
+        body: {
+          id: oldProfileId,
+          phone: '+967771111111',
+          role: 'customer',
+          auth_uid: 'new-customer-auth-uid',
+        },
+      },
+    );
+    assert.equal(oldPhoneSignup.status, 200);
+    assert.equal(
+      store.values.profiles[oldProfileId].auth_uid,
+      'new-customer-auth-uid',
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('verified signup with a released phone may create a profile using a fresh UID', async () => {
+  const phoneKey = '967771111111';
+  const uid = '5f4dcc3b5aa765d61d8327deb882cf99';
+  const { server, store } = await startDatabaseApp({
+    users: {
+      'signup-token': {
+        uid,
+        profile_id: phoneKey,
+        role: 'customer',
+        otp_signup: true,
+      },
+    },
+  });
+
+  try {
+    const result = await request(server, `profiles/${phoneKey}`, {
+      method: 'PUT',
+      token: 'signup-token',
+      body: {
+        id: phoneKey,
+        full_name: 'Customer',
+        phone: '+967771111111',
+        role: 'customer',
+        auth_uid: uid,
+        email_verified: false,
+        is_verified: false,
+        created_at: new Date().toISOString(),
+      },
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(store.values.profiles[phoneKey].auth_uid, uid);
+  } finally {
+    server.close();
+  }
+});
+
+test('phone migration moves merchant and driver keyed references', async () => {
+  for (const role of ['merchant', 'driver']) {
+    const oldProfileId = role === 'merchant' ? 'merchant-old' : 'driver-old';
+    const newProfileId = role === 'merchant'
+      ? '967772222222'
+      : '967773333333';
+    const phone = role === 'merchant' ? '+967772222222' : '+967773333333';
+    const uid = `${role}-auth-uid`;
+    const keyedRoot = role === 'merchant'
+      ? {
+          merchant_withdrawals: {
+            [oldProfileId]: { request1: { merchant_id: oldProfileId } },
+          },
+        }
+      : {
+          driver_preferences: {
+            [oldProfileId]: { favorites: { order1: true } },
+          },
+        };
+    const roleReferences = role === 'merchant'
+      ? {
+          products: { product1: { merchant_id: oldProfileId } },
+          promotions: { promotion1: { merchant_id: oldProfileId } },
+        }
+      : {
+          deliveries: { delivery1: { driver_id: oldProfileId } },
+          delivery_updates: { update1: { driver_id: oldProfileId } },
+        };
+    const { server, store } = await startDatabaseApp({
+      initial: {
+        profiles: {
+          [oldProfileId]: {
+            id: oldProfileId,
+            phone: role === 'merchant' ? '+967771111111' : '+967771111112',
+            role,
+            auth_uid: uid,
+          },
+        },
+        auth_index: { [uid]: { profile_id: oldProfileId } },
+        phone_change_verifications: {
+          [uid]: {
+            verification_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            uid,
+            profile_id: oldProfileId,
+            phone,
+            phone_key: newProfileId,
+            expires_at_ms: Date.now() + 60_000,
+          },
+        },
+        ...keyedRoot,
+        ...roleReferences,
+      },
+      users: {
+        'phone-change-token': {
+          uid,
+          profile_id: oldProfileId,
+          role,
+        },
+      },
+    });
+
+    try {
+      const result = await changePhoneRequest(server, { phone });
+      assert.equal(result.status, 200);
+      assert.equal(store.values.profiles[newProfileId].auth_uid, uid);
+      if (role === 'merchant') {
+        assert.equal(store.values.products.product1.merchant_id, newProfileId);
+        assert.equal(store.values.promotions.promotion1.merchant_id, newProfileId);
+        assert.equal(
+          store.values.merchant_withdrawals[newProfileId].request1.merchant_id,
+          newProfileId,
+        );
+        assert.equal(store.values.merchant_withdrawals[oldProfileId], undefined);
+      } else {
+        assert.equal(store.values.deliveries.delivery1.driver_id, newProfileId);
+        assert.equal(
+          store.values.delivery_updates.update1.driver_id,
+          newProfileId,
+        );
+        assert.deepEqual(
+          store.values.driver_preferences[newProfileId].favorites,
+          { order1: true },
+        );
+        assert.equal(store.values.driver_preferences[oldProfileId], undefined);
+      }
+    } finally {
+      server.close();
+    }
+  }
+});
 
 async function submitPaymentProofRequest(server, {
   orderId = 'order-1',
@@ -495,6 +773,117 @@ test('drivers can read only their own preferences', async () => {
   }
 });
 
+test('customer notifications accept profile and Firebase UID recipients', async () => {
+  const { server } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          auth_uid: 'uid-customer',
+          role: 'customer',
+        },
+      },
+      auth_index: {
+        'uid-customer': { profile_id: 'customer-1', role: 'customer' },
+      },
+      notifications: {
+        'phone-recipient': {
+          profile_id: 'customer-1',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+        'uid-recipient': {
+          profile_id: 'legacy-profile-id',
+          user_id: 'uid-customer',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+  });
+  try {
+    const notifications = await request(
+      server,
+      'notifications',
+      { token: 'customer-token' },
+    );
+    const uidRead = await request(
+      server,
+      'notifications/uid-recipient',
+      { method: 'PATCH', token: 'customer-token', body: { is_read: true } },
+    );
+    const uidDelete = await request(
+      server,
+      'notifications/uid-recipient',
+      { method: 'DELETE', token: 'customer-token' },
+    );
+    assert.deepEqual(Object.keys(notifications.body), [
+      'phone-recipient',
+      'uid-recipient',
+    ]);
+    assert.equal(uidRead.status, 200);
+    assert.equal(uidRead.body.is_read, true);
+    assert.equal(uidDelete.status, 200);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('admin deleting an order removes every matching notification', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'admin-1': {
+          id: 'admin-1',
+          auth_uid: 'uid-admin',
+          role: 'admin',
+        },
+      },
+      auth_index: {
+        'uid-admin': { profile_id: 'admin-1', role: 'admin' },
+      },
+      orders: {
+        'order-cod': { id: 'order-cod', status: 'delivered' },
+      },
+      notifications: {
+        'customer-cod': {
+          profile_id: 'customer-1',
+          recipient_role: 'customer',
+          order_id: 'order-cod',
+          is_read: false,
+        },
+        'other-order': {
+          profile_id: 'customer-1',
+          recipient_role: 'customer',
+          order_id: 'order-other',
+          is_read: false,
+        },
+      },
+    },
+    users: {
+      'admin-token': {
+        uid: 'uid-admin',
+        profile_id: 'admin-1',
+        role: 'admin',
+      },
+    },
+  });
+  try {
+    const deleted = await request(
+      server,
+      'orders/order-cod',
+      { method: 'DELETE', token: 'admin-token' },
+    );
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+    assert.equal(store.values.orders['order-cod'], undefined);
+    assert.equal(store.values.notifications['customer-cod'], undefined);
+    assert.ok(store.values.notifications['other-order']);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('notification recipients can only update their own read status', async () => {
   const { server, store } = await startDatabaseApp({
     initial: {
@@ -549,11 +938,24 @@ test('notification recipients can only update their own read status', async () =
         body: { title: 'Modified by customer' },
       },
     );
-
     assert.equal(markAsRead.status, 200);
     assert.equal(store.values.notifications['notification-1'].is_read, true);
     assert.equal(updateOtherNotification.status, 403);
     assert.equal(editNotification.status, 403);
+
+    const deleteOwnNotification = await request(
+      server,
+      'notifications/notification-1',
+      { method: 'DELETE', token: 'customer-token' },
+    );
+    const deleteOtherNotification = await request(
+      server,
+      'notifications/notification-2',
+      { method: 'DELETE', token: 'customer-token' },
+    );
+    assert.equal(deleteOwnNotification.status, 200);
+    assert.equal(store.values.notifications['notification-1'], undefined);
+    assert.equal(deleteOtherNotification.status, 403);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -639,7 +1041,15 @@ test('customer can update their profile but cannot change protected identity fie
     const profileUpdate = await request(server, 'profiles/customer-1', {
       method: 'PATCH',
       token: 'customer-token',
-      body: { full_name: 'After' },
+      body: {
+        full_name: 'After',
+        city: 'Sanaa',
+        address: 'Street 1',
+        current_location: '15.3,44.2',
+        delivery_addresses: [{ id: 'home', city: 'Sanaa', address: 'Street 1' }],
+        selected_delivery_address_id: 'home',
+        profile_image: 'https://example.test/avatar.webp',
+      },
     });
     const roleUpdate = await request(server, 'profiles/customer-1', {
       method: 'PATCH',
@@ -651,6 +1061,15 @@ test('customer can update their profile but cannot change protected identity fie
       token: 'customer-token',
       body: { email: 'unverified@example.com' },
     });
+    const unrelatedProfileField = await request(
+      server,
+      'profiles/customer-1',
+      {
+        method: 'PATCH',
+        token: 'customer-token',
+        body: { shop_contact_phones: [] },
+      },
+    );
     const authIndexUpdate = await request(server, 'auth_index/uid-customer', {
       method: 'PUT',
       token: 'customer-token',
@@ -659,8 +1078,14 @@ test('customer can update their profile but cannot change protected identity fie
 
     assert.equal(profileUpdate.status, 200);
     assert.equal(store.values.profiles['customer-1'].full_name, 'After');
+    assert.equal(store.values.profiles['customer-1'].city, 'Sanaa');
+    assert.equal(
+      store.values.profiles['customer-1'].profile_image,
+      'https://example.test/avatar.webp',
+    );
     assert.equal(roleUpdate.status, 403);
     assert.equal(emailUpdate.status, 403);
+    assert.equal(unrelatedProfileField.status, 403);
     assert.equal(authIndexUpdate.status, 403);
   } finally {
     await new Promise((resolve) => server.close(resolve));

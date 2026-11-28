@@ -206,6 +206,10 @@ function createFirebaseDependencies() {
         profile_id: profileId,
         role: String(profile.role ?? 'customer').trim().toLowerCase(),
       }),
+    storePhoneChangeVerification: (uid, verification) =>
+      getFirebaseDatabase()
+        .ref(`phone_change_verifications/${uid}`)
+        .set(verification),
     syncVerifiedEmail: (profileId, email) =>
       getFirebaseDatabase().ref(`profiles/${profileId}`).update({
         email,
@@ -236,11 +240,58 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     verifyIdToken,
     resolveProfile,
     syncAuthIndex,
+    storePhoneChangeVerification = async () => {},
     syncVerifiedEmail = async () => {},
     updateCustomClaims,
     updateProfilePassword,
     updateAuthPassword,
   } = dependencies;
+
+  async function resolvePhoneChange(req, phone) {
+    const authorization = req.headers.authorization ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(authorization);
+    if (!match) {
+      return { error: { status: 401, code: 'authentication_required' } };
+    }
+
+    const user = await verifyIdToken(match[1]);
+    if (!user?.uid) {
+      return { error: { status: 401, code: 'invalid_authentication' } };
+    }
+    const resolved = await resolveProfile(user.uid, user);
+    const profileId = String(resolved?.profileId ?? '').trim();
+    const profile = resolved?.profile;
+    const role = String(profile?.role ?? '').trim().toLowerCase();
+    const linkedUid = String(profile?.auth_uid ?? profile?.authUid ?? '').trim();
+    if (
+      !profile ||
+      !['customer', 'merchant', 'driver'].includes(role) ||
+      (linkedUid && linkedUid !== user.uid) ||
+      (!linkedUid &&
+        user.uid !== profileId &&
+        user.uid !== String(profile.id ?? ''))
+    ) {
+      return { error: { status: 403, code: 'phone_change_forbidden' } };
+    }
+
+    if (normalizePhone(profile.phone ?? '') === phone) {
+      return { error: { status: 400, code: 'phone_unchanged' } };
+    }
+    const existing = await readProfile(normalizeYemenPhoneKey(phone));
+    if (existing) {
+      return { error: { status: 409, code: 'phone_already_in_use' } };
+    }
+    return { uid: user.uid, profileId, profile, role };
+  }
+
+  function sendPhoneChangeError(res, error) {
+    const status = error?.status ?? 500;
+    const code = error?.code ?? 'phone_change_verification_failed';
+    return res.status(status).json({
+      success: false,
+      error_code: code,
+    });
+  }
 
   router.post('/request-otp', async (req, res) => {
     try {
@@ -257,6 +308,13 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       const phoneKey = normalizeYemenPhoneKey(phone);
       const forSignup = req.body?.for_signup === true;
       const forPasswordReset = req.body?.for_password_reset === true;
+      const updatePhone = req.body?.update_phone_on_current_user === true;
+      if (updatePhone) {
+        const context = await resolvePhoneChange(req, phone);
+        if (context.error) {
+          return sendPhoneChangeError(res, context.error);
+        }
+      }
       if (forSignup || forPasswordReset) {
         const profile = await readProfile(phoneKey);
         if (forSignup && profile) {
@@ -320,6 +378,7 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       const phone = normalizePhone(req.body?.phone ?? '');
       const phoneKey = normalizeYemenPhoneKey(phone);
       const otp = String(req.body?.otp ?? '').replace(/\D/g, '');
+      const updatePhone = req.body?.update_phone_on_current_user === true;
 
       if (!phone || !phoneKey) {
         return res.status(400).json({
@@ -335,15 +394,44 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         });
       }
 
+      const phoneChange = updatePhone
+        ? await resolvePhoneChange(req, phone)
+        : null;
+      if (phoneChange?.error) {
+        return sendPhoneChangeError(res, phoneChange.error);
+      }
       await verifyWhatsAppOtp(phone, otp);
+      if (phoneChange) {
+        const now = Date.now();
+        await storePhoneChangeVerification(phoneChange.uid, {
+          verification_id: crypto.randomBytes(16).toString('hex'),
+          uid: phoneChange.uid,
+          profile_id: phoneChange.profileId,
+          phone,
+          phone_key: phoneKey,
+          created_at_ms: now,
+          expires_at_ms: now + 5 * 60 * 1000,
+        });
+        return res.json({
+          success: true,
+          message: 'تم التحقق من رقم الهاتف بنجاح',
+          phone,
+          user: { phone },
+        });
+      }
+
       const profile = await readProfile(phoneKey);
-      const uid = String(
-        profile?.auth_uid || profile?.authUid || profile?.id || phoneKey,
-      ).trim();
+      const isNewSignup = req.body?.for_signup === true && !profile;
+      const uid = isNewSignup
+        ? crypto.randomBytes(16).toString('hex')
+        : String(
+          profile?.auth_uid || profile?.authUid || profile?.id || phoneKey,
+        ).trim();
       const customToken = await createCustomToken(uid, {
         profile_id: String(profile?.id ?? phoneKey),
         role: String(profile?.role ?? 'customer').trim().toLowerCase(),
         otp_verified: true,
+        ...(isNewSignup ? { otp_signup: true } : {}),
       });
       return res.json({
         success: true,

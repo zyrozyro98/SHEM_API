@@ -6,6 +6,38 @@ const {
 } = require('../services/firebase_admin');
 const { getVisiblePromotions } = require('./promotions');
 
+async function updateMerchantSearchRecords(oldProfileId, newProfileId) {
+  if (!process.env.DATABASE_URL) return [];
+  const { query } = require('../db');
+  const result = await query(
+    `update product_search_documents
+     set merchant_id = $1,
+         payload = jsonb_set(payload, '{merchant_id}', to_jsonb($1::text), true),
+         updated_at = now()
+     where merchant_id = $2 or payload->>'merchant_id' = $2
+     returning product_id`,
+    [newProfileId, oldProfileId],
+  );
+  return result.rows.map((row) => String(row.product_id));
+}
+
+async function restoreMerchantSearchRecords(
+  currentProfileId,
+  previousProfileId,
+  productIds,
+) {
+  if (!process.env.DATABASE_URL || productIds.length === 0) return;
+  const { query } = require('../db');
+  await query(
+    `update product_search_documents
+     set merchant_id = $1,
+         payload = jsonb_set(payload, '{merchant_id}', to_jsonb($1::text), true),
+         updated_at = now()
+     where merchant_id = $2 and product_id = any($3::text[])`,
+    [previousProfileId, currentProfileId, productIds],
+  );
+}
+
 const publicReadRoots = new Set([
   'products',
   'product_categories',
@@ -493,6 +525,25 @@ function isOwnerPath(path, root, profileId) {
   return parts[0] === root && parts[1] === profileId;
 }
 
+function notificationRecipientIds(notification) {
+  return [
+    notification?.profile_id,
+    notification?.profileId,
+    notification?.user_id,
+    notification?.userId,
+    notification?.recipient_id,
+    notification?.recipientId,
+  ]
+    .map((value) => String(value ?? '').trim())
+    .filter(Boolean);
+}
+
+function notificationBelongsToCaller(notification, caller) {
+  const recipientIds = notificationRecipientIds(notification);
+  return recipientIds.includes(caller.profileId) ||
+    recipientIds.includes(caller.uid);
+}
+
 function canReadPrivatePath(path, caller, value) {
   if (isAdmin(caller)) return true;
   const parts = path.split('/');
@@ -531,18 +582,11 @@ function canReadPrivatePath(path, caller, value) {
       if (parts.length === 1 && value && typeof value === 'object') {
         return Object.fromEntries(
           Object.entries(value).filter(([, notification]) =>
-            [caller.profileId, caller.uid].includes(String(
-              notification?.profile_id ??
-              notification?.user_id ??
-              notification?.recipient_id ??
-              '',
-            ))
+            notificationBelongsToCaller(notification, caller)
           ),
         );
       }
-      return [caller.profileId, caller.uid].includes(String(
-        value?.profile_id ?? value?.user_id ?? value?.recipient_id ?? '',
-      ));
+      return notificationBelongsToCaller(value, caller);
     case 'driver_preferences':
       return caller.role === 'driver' &&
         parts.length >= 2 &&
@@ -573,9 +617,19 @@ function validProfileWrite(path, caller, current, next) {
     !allowedFields.has(key) &&
     !(isCreate && ['id', 'role', 'auth_uid', 'password_hash',
       'auth_provider', 'google_email', 'google_uid', 'created_at',
-      'is_verified', 'phone', 'email']
+      'is_verified', 'email_verified', 'phone', 'email']
       .includes(key))
   )) {
+    return false;
+  }
+  if (
+    isCreate &&
+    next.email_verified === true &&
+    caller.emailVerified !== true
+  ) {
+    return false;
+  }
+  if (next.email_verified != null && typeof next.email_verified !== 'boolean') {
     return false;
   }
   if (!isPhoneAliasPath &&
@@ -611,6 +665,149 @@ function changedKeys(current, next) {
     [...new Set([...Object.keys(before), ...Object.keys(after)])]
       .filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key])),
   );
+}
+
+const profileReferenceFields = new Set([
+  'id',
+  'profile_id',
+  'profileId',
+  'customer_id',
+  'customerId',
+  'merchant_id',
+  'merchantId',
+  'driver_id',
+  'driverId',
+  'driver_profile_id',
+  'driverProfileId',
+  'assigned_driver_id',
+  'assignedDriverId',
+  'courier_id',
+  'courierId',
+  'user_id',
+  'userId',
+  'customer_profile_id',
+  'customerProfileId',
+  'merchant_profile_id',
+  'merchantProfileId',
+  'uploaded_by',
+  'uploadedBy',
+  'owner_profile_id',
+  'ownerProfileId',
+  'created_by',
+  'createdBy',
+  'sender_id',
+  'senderId',
+  'recipient_id',
+  'recipientId',
+]);
+
+const profilePhoneFields = new Set([
+  'phone',
+  'phone_number',
+  'phoneNumber',
+  'mobile',
+  'customer_phone',
+  'merchant_phone',
+  'driver_phone',
+]);
+
+const profileKeyedRoots = new Set([
+  'customers',
+  'merchant_withdrawals',
+  'driver_preferences',
+]);
+
+const phoneMigrationRoots = {
+  customer: [
+    'account_deletion_requests',
+    'auth_index',
+    'auth_switch_sessions',
+    'customers',
+    'deliveries',
+    'delivery_updates',
+    'notifications',
+    'orders',
+    'payment_proofs',
+    'payments',
+    'profiles',
+    'product_ratings',
+    'refund_requests',
+    'support_requests',
+    'users',
+  ],
+  merchant: [
+    'auth_index',
+    'auth_switch_sessions',
+    'merchant_withdrawal_requests',
+    'merchant_withdrawals',
+    'notifications',
+    'orders',
+    'product_ratings',
+    'products',
+    'profiles',
+    'promotions',
+    'users',
+  ],
+  driver: [
+    'auth_index',
+    'auth_switch_sessions',
+    'deliveries',
+    'delivery_updates',
+    'driver_preferences',
+    'notifications',
+    'orders',
+    'profiles',
+    'users',
+  ],
+};
+
+function rewriteProfileReferences(value, oldProfileId, newProfileId, oldPhone, newPhone) {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      rewriteProfileReferences(item, oldProfileId, newProfileId, oldPhone, newPhone)
+    );
+  }
+  if (!value || typeof value !== 'object') return value;
+
+  return Object.fromEntries(Object.entries(value).map(([key, child]) => {
+    if (
+      profileReferenceFields.has(key) &&
+      String(child ?? '') === oldProfileId
+    ) {
+      return [key, newProfileId];
+    }
+    if (
+      profilePhoneFields.has(key) &&
+      String(child ?? '').replace(/\D/g, '') === oldPhone.replace(/\D/g, '')
+    ) {
+      return [key, newPhone];
+    }
+    return [
+      key,
+      rewriteProfileReferences(
+        child,
+        oldProfileId,
+        newProfileId,
+        oldPhone,
+        newPhone,
+      ),
+    ];
+  }));
+}
+
+function collectValueUpdates(before, after, path, updates) {
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  const isObject = (value) =>
+    value != null && typeof value === 'object';
+  if (isObject(before) && isObject(after) &&
+      Array.isArray(before) === Array.isArray(after)) {
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    for (const key of keys) {
+      collectValueUpdates(before[key], after[key], `${path}/${key}`, updates);
+    }
+    return;
+  }
+  updates[path] = after ?? null;
 }
 
 function validOrderWrite(path, caller, current, next) {
@@ -768,19 +965,10 @@ function canWrite(path, caller, current, next) {
       return false;
     case 'notifications':
       if (next == null) {
-        return [caller.profileId, caller.uid].includes(String(
-          current?.profile_id ??
-          current?.user_id ??
-          current?.recipient_id ??
-          '',
-        ));
+        return notificationBelongsToCaller(current, caller);
       }
-      return [caller.profileId, caller.uid].includes(String(
-        (next ?? current)?.profile_id ??
-        (next ?? current)?.user_id ??
-        (next ?? current)?.recipient_id ??
-        '',
-      )) &&
+      return current != null &&
+        notificationBelongsToCaller(current, caller) &&
         [...changedKeys(current, next)].every((key) =>
           (key === 'read' || key === 'is_read') &&
           typeof next?.[key] === 'boolean'
@@ -1656,6 +1844,8 @@ async function buildCheckoutOrder({ db, caller, body }) {
 function createDatabaseRouter({
   database = getFirebaseDatabase,
   verifyIdToken = (token) => getFirebaseAuth().verifyIdToken(token),
+  updateMerchantSearchReferences = updateMerchantSearchRecords,
+  restoreMerchantSearchReferences = restoreMerchantSearchRecords,
 } = {}) {
   const router = express.Router();
 
@@ -1717,13 +1907,263 @@ function createDatabaseRouter({
       role = currentRole;
     } else if (
       (role && role !== 'customer') ||
-      token.uid !== profileId
+      (
+        token.uid !== profileId &&
+        !(
+          token.otp_signup === true &&
+          role === 'customer' &&
+          /^\d{12}$/.test(claimedProfileId)
+        )
+      )
     ) {
       return null;
     }
     role = role || 'customer';
-    return { uid: token.uid, role, profileId };
+    return {
+      uid: token.uid,
+      role,
+      profileId,
+      emailVerified: token.email_verified === true,
+    };
   }
+
+  router.post('/phone-change', async (req, res) => {
+    let caller;
+    try {
+      caller = await getCaller(req);
+    } catch (error) {
+      console.error('Phone change authentication failed:', error.message);
+      return res.status(401).json({ error_code: 'invalid_authentication' });
+    }
+    if (!caller) {
+      return res.status(401).json({
+        error_code: 'authentication_required',
+      });
+    }
+    if (!['customer', 'merchant', 'driver'].includes(caller.role)) {
+      return res.status(403).json({ error_code: 'phone_change_forbidden' });
+    }
+
+    const digits = String(req.body?.phone ?? '').replace(/\D/g, '');
+    if (!/^967[0-9]{9}$/.test(digits)) {
+      return res.status(400).json({ error_code: 'invalid_phone' });
+    }
+    const phone = `+${digits}`;
+    const newProfileId = digits;
+    const oldProfileId = caller.profileId;
+    if (!oldProfileId || oldProfileId === newProfileId) {
+      return res.status(400).json({ error_code: 'phone_unchanged' });
+    }
+
+    const db = database();
+    const oldProfileRef = db.ref(`profiles/${oldProfileId}`);
+    const newProfileRef = db.ref(`profiles/${newProfileId}`);
+    let reservedProfile = false;
+    let migrationCommitted = false;
+    let updatedMerchantProductIds = [];
+    try {
+      const [oldProfileSnapshot, existingProfileSnapshot, proofSnapshot] =
+        await Promise.all([
+          oldProfileRef.once('value'),
+          newProfileRef.once('value'),
+          db.ref(`phone_change_verifications/${caller.uid}`).once('value'),
+        ]);
+      const oldProfile = oldProfileSnapshot.val();
+      const existingProfile = existingProfileSnapshot.val();
+      const proof = proofSnapshot.val();
+      const linkedUid = String(
+        oldProfile?.auth_uid ?? oldProfile?.authUid ?? '',
+      ).trim();
+      if (
+        !oldProfile ||
+        String(oldProfile.role ?? '').trim().toLowerCase() !== caller.role ||
+        (linkedUid && linkedUid !== caller.uid) ||
+        (!linkedUid &&
+          caller.uid !== oldProfileId &&
+          caller.uid !== String(oldProfile.id ?? ''))
+      ) {
+        return res.status(403).json({ error_code: 'profile_not_owned' });
+      }
+      if (existingProfile) {
+        return res.status(409).json({ error_code: 'phone_already_in_use' });
+      }
+      if (
+        !proof ||
+        !/^[a-f0-9]{32}$/i.test(String(proof.verification_id ?? '')) ||
+        String(proof.uid ?? '') !== caller.uid ||
+        String(proof.profile_id ?? '') !== oldProfileId ||
+        String(proof.phone ?? '') !== phone ||
+        String(proof.phone_key ?? '') !== newProfileId ||
+        !Number.isFinite(Number(proof.expires_at_ms)) ||
+        Number(proof.expires_at_ms) <= Date.now()
+      ) {
+        return res.status(403).json({
+          error_code: 'phone_change_verification_required',
+        });
+      }
+
+      const roots = phoneMigrationRoots[caller.role];
+      const snapshots = await Promise.all(
+        roots.map((root) => db.ref(root).once('value')),
+      );
+      const updates = {};
+      for (let index = 0; index < roots.length; index += 1) {
+        const root = roots[index];
+        const value = snapshots[index].val();
+        if (!value || typeof value !== 'object') continue;
+
+        let before = value;
+        let after = rewriteProfileReferences(
+          value,
+          oldProfileId,
+          newProfileId,
+          String(oldProfile.phone ?? ''),
+          phone,
+        );
+        if (profileKeyedRoots.has(root) && value[oldProfileId] != null) {
+          if (value[newProfileId] != null) {
+            return res.status(409).json({
+              error_code: 'profile_reference_conflict',
+            });
+          }
+          updates[`${root}/${newProfileId}`] = rewriteProfileReferences(
+            value[oldProfileId],
+            oldProfileId,
+            newProfileId,
+            String(oldProfile.phone ?? ''),
+            phone,
+          );
+          updates[`${root}/${oldProfileId}`] = null;
+          before = { ...value };
+          after = { ...after };
+          delete before[oldProfileId];
+          delete before[newProfileId];
+          delete after[oldProfileId];
+          delete after[newProfileId];
+        }
+        if (root === 'product_ratings') {
+          before = { ...before };
+          after = { ...after };
+          for (const [productId, productRatings] of Object.entries(value)) {
+            if (
+              !productRatings ||
+              typeof productRatings !== 'object' ||
+              productRatings[oldProfileId] == null
+            ) {
+              continue;
+            }
+            if (productRatings[newProfileId] != null) {
+              return res.status(409).json({
+                error_code: 'profile_reference_conflict',
+              });
+            }
+            updates[`product_ratings/${productId}/${newProfileId}`] =
+              after[productId][oldProfileId];
+            updates[`product_ratings/${productId}/${oldProfileId}`] = null;
+            before[productId] = { ...productRatings };
+            after[productId] = { ...after[productId] };
+            delete before[productId][oldProfileId];
+            delete after[productId][oldProfileId];
+            delete before[productId][newProfileId];
+            delete after[productId][newProfileId];
+          }
+        }
+        if (root === 'profiles') {
+          before = { ...before };
+          after = { ...after };
+          delete before[oldProfileId];
+          delete before[newProfileId];
+          delete after[oldProfileId];
+          delete after[newProfileId];
+        }
+        if (root === 'auth_index') {
+          before = { ...before };
+          after = { ...after };
+          delete before[caller.uid];
+          delete after[caller.uid];
+        }
+        collectValueUpdates(before, after, root, updates);
+      }
+
+      const migratedProfile = {
+        ...oldProfile,
+        id: newProfileId,
+        phone,
+        auth_uid: caller.uid,
+      };
+      const reservation = await newProfileRef.transaction((current) =>
+        current == null ? migratedProfile : undefined,
+      );
+      if (!reservation.committed) {
+        return res.status(409).json({ error_code: 'phone_already_in_use' });
+      }
+      reservedProfile = true;
+
+      const proofRef = db.ref(`phone_change_verifications/${caller.uid}`);
+      const consumedProof = await proofRef.transaction((current) =>
+        current?.verification_id === proof.verification_id &&
+          Number(current.expires_at_ms) > Date.now()
+          ? null
+          : undefined,
+      );
+      if (!consumedProof.committed) {
+        await newProfileRef.transaction((current) =>
+          current?.auth_uid === caller.uid ? null : undefined,
+        );
+        reservedProfile = false;
+        return res.status(403).json({
+          error_code: 'phone_change_verification_required',
+        });
+      }
+
+      if (caller.role === 'merchant') {
+        updatedMerchantProductIds = await updateMerchantSearchReferences(
+          oldProfileId,
+          newProfileId,
+        );
+      }
+      updates[`profiles/${oldProfileId}`] = null;
+      updates[`auth_index/${caller.uid}`] = {
+        phone,
+        email: oldProfile.email ?? null,
+        profile_id: newProfileId,
+        role: caller.role,
+      };
+      await db.ref().update(updates);
+      migrationCommitted = true;
+      return res.json({
+        success: true,
+        profile: migratedProfile,
+      });
+    } catch (error) {
+      if (
+        caller.role === 'merchant' &&
+        updatedMerchantProductIds.length > 0 &&
+        !migrationCommitted
+      ) {
+        try {
+          await restoreMerchantSearchReferences(
+            newProfileId,
+            oldProfileId,
+            updatedMerchantProductIds,
+          );
+        } catch (restoreError) {
+          console.error('Merchant search reference rollback failed:', restoreError);
+        }
+      }
+      if (reservedProfile && !migrationCommitted) {
+        try {
+          await newProfileRef.transaction((current) =>
+            current?.auth_uid === caller.uid ? null : undefined,
+          );
+        } catch (cleanupError) {
+          console.error('Phone change reservation cleanup failed:', cleanupError);
+        }
+      }
+      console.error('Phone change migration failed:', error);
+      return res.status(500).json({ error_code: 'phone_change_failed' });
+    }
+  });
 
   router.post('/merchant-withdrawals', async (req, res) => {
     let caller;
@@ -2858,7 +3298,11 @@ function createDatabaseRouter({
       if (error instanceof TypeError) {
         return res.status(400).json({ error_code: 'invalid_database_request' });
       }
-      console.error('Firebase database gateway failed:', error.code ?? 'unknown');
+      console.error(
+        'Firebase database gateway failed:',
+        error.code ?? 'unknown',
+        error?.stack ?? '',
+      );
       const status = error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED' ? 503 : 500;
       return res.status(status).json({
         error_code: status === 503

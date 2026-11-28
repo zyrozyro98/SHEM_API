@@ -240,6 +240,132 @@ test('verify-otp verifies the code with Wawp for the normalized phone number', a
   }
 });
 
+test('signup OTP creates a new Firebase UID independent of the phone number', async () => {
+  const originalFetch = global.fetch;
+  const originalApiUrl = process.env.WAWP_API_URL;
+  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
+  const originalToken = process.env.WAWP_ACCESS_TOKEN;
+  process.env.WAWP_API_URL = 'https://api.wawp.net';
+  process.env.WAWP_INSTANCE_ID = 'demo-instance';
+  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
+  global.fetch = async (url, options) => {
+    if (!String(url).includes('api.wawp.net')) {
+      return originalFetch(url, options);
+    }
+    return new Response(JSON.stringify({ code: 'success' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  let tokenRequest;
+  const server = await startAuthApp({
+    createCustomToken: async (uid, claims) => {
+      tokenRequest = { uid, claims };
+      return 'new-signup-token';
+    },
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/verify-otp`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: '+967771234567',
+          otp: '123456',
+          for_signup: true,
+        }),
+      },
+    );
+    assert.equal(response.status, 200, await response.clone().text());
+    const result = await response.json();
+    assert.equal(result.custom_token, 'new-signup-token');
+    assert.match(tokenRequest.uid, /^[a-f0-9]{32}$/);
+    assert.notEqual(tokenRequest.uid, '967771234567');
+    assert.equal(tokenRequest.claims.profile_id, '967771234567');
+    assert.equal(tokenRequest.claims.otp_signup, true);
+  } finally {
+    server.close();
+    global.fetch = originalFetch;
+    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
+    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
+    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+  }
+});
+
+test('phone-change OTP stores a short-lived proof bound to the signed-in profile', async () => {
+  const originalFetch = global.fetch;
+  const originalApiUrl = process.env.WAWP_API_URL;
+  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
+  const originalToken = process.env.WAWP_ACCESS_TOKEN;
+  process.env.WAWP_API_URL = 'https://api.wawp.net';
+  process.env.WAWP_INSTANCE_ID = 'demo-instance';
+  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
+  global.fetch = async (url, options) => {
+    if (!String(url).includes('api.wawp.net')) {
+      return originalFetch(url, options);
+    }
+    return new Response(JSON.stringify({ code: 'success' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  let savedProof;
+  const server = await startAuthApp({
+    verifyIdToken: async (token) => {
+      assert.equal(token, 'valid-id-token');
+      return { uid: 'customer-uid', profile_id: '967771234567' };
+    },
+    resolveProfile: async () => ({
+      profileId: '967771234567',
+      profile: {
+        id: '967771234567',
+        auth_uid: 'customer-uid',
+        phone: '+967771234567',
+        role: 'customer',
+      },
+    }),
+    storePhoneChangeVerification: async (uid, proof) => {
+      savedProof = { uid, proof };
+    },
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/verify-otp`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer valid-id-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          phone: '+967772222222',
+          otp: '123456',
+          update_phone_on_current_user: true,
+        }),
+      },
+    );
+    assert.equal(response.status, 200, await response.clone().text());
+    const result = await response.json();
+    assert.equal(result.custom_token, undefined);
+    assert.equal(savedProof.uid, 'customer-uid');
+    assert.equal(savedProof.proof.profile_id, '967771234567');
+    assert.equal(savedProof.proof.phone, '+967772222222');
+    assert.equal(savedProof.proof.phone_key, '967772222222');
+    assert.ok(savedProof.proof.expires_at_ms > Date.now());
+  } finally {
+    server.close();
+    global.fetch = originalFetch;
+    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
+    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
+    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+  }
+});
+
 test('password change requires a valid Firebase session and current password', async () => {
   const profile = {
     id: '967771234567',
