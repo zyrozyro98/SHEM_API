@@ -4009,6 +4009,26 @@ function createDatabaseRouter({
       }, undefined, false);
 
       if (!result.committed) {
+        const parts = path.split('/');
+        if (req.method === 'PATCH' && parts[0] === 'profiles' &&
+            parts.length === 2) {
+          const latestSnapshot = await ref.once('value');
+          const latest = latestSnapshot.val();
+          const latestNext = applyPatch(latest, req.body);
+          const latestAuthUid = String(
+            latest?.auth_uid ?? latest?.authUid ?? '',
+          ).trim();
+          if (!latest ||
+              (!isAdmin(caller) &&
+               latestAuthUid &&
+               latestAuthUid !== caller.uid) ||
+              !canWrite(path, caller, latest, latestNext)) {
+            return res.status(403).json({ error_code: 'forbidden' });
+          }
+          await ref.update(req.body);
+          const savedSnapshot = await ref.once('value');
+          return res.json(savedSnapshot.val());
+        }
         return res.status(412).json({ error_code: 'precondition_failed' });
       }
       if (req.method === 'DELETE' &&

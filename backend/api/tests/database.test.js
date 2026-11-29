@@ -7,8 +7,15 @@ function clone(value) {
   return value == null ? value : JSON.parse(JSON.stringify(value));
 }
 
-function createDatabase(initial = {}) {
+function createDatabase(
+  initial = {},
+  {
+    abortFirstTransaction = false,
+    authUidOnTransactionAbort,
+  } = {},
+) {
   const values = clone(initial);
+  let shouldAbortFirstTransaction = abortFirstTransaction;
   const getAt = (path) => path
     ? path.split('/').reduce(
         (value, segment) => value?.[segment],
@@ -35,11 +42,24 @@ function createDatabase(initial = {}) {
         once: async () => ({ val: () => clone(getAt(path) ?? null) }),
         update: async (updates) => {
           for (const [updatePath, next] of Object.entries(updates)) {
-            setAt(updatePath, next);
+            setAt(path ? `${path}/${updatePath}` : updatePath, next);
           }
         },
         transaction: async (update) => {
           const current = clone(getAt(path) ?? null);
+          if (shouldAbortFirstTransaction) {
+            shouldAbortFirstTransaction = false;
+            if (authUidOnTransactionAbort && current) {
+              setAt(path, {
+                ...current,
+                auth_uid: authUidOnTransactionAbort,
+              });
+            }
+            return {
+              committed: false,
+              snapshot: { val: () => clone(current) },
+            };
+          }
           const next = update(current);
           if (next === undefined) {
             return {
@@ -61,10 +81,15 @@ function createDatabase(initial = {}) {
 async function startDatabaseApp({
   initial = {},
   users = {},
+  abortFirstTransaction = false,
+  authUidOnTransactionAbort,
   updateMerchantSearchReferences = async () => [],
   restoreMerchantSearchReferences = async () => {},
 } = {}) {
-  const store = createDatabase(initial);
+  const store = createDatabase(initial, {
+    abortFirstTransaction,
+    authUidOnTransactionAbort,
+  });
   const app = express();
   app.use(express.json());
   app.use('/database', createDatabaseRouter({
@@ -1858,6 +1883,81 @@ test('customer can update their profile but cannot change protected identity fie
     assert.equal(emailUpdate.status, 403);
     assert.equal(unrelatedProfileField.status, 403);
     assert.equal(authIndexUpdate.status, 403);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('customer profile patch recovers from an aborted write transaction', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+          full_name: 'Customer',
+          city: 'Old city',
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+    abortFirstTransaction: true,
+  });
+  try {
+    const result = await request(server, 'profiles/customer-1', {
+      method: 'PATCH',
+      token: 'customer-token',
+      body: {
+        city: 'Sanaa',
+        delivery_addresses: [{ id: 'home', city: 'Sanaa' }],
+        profile_image: 'gs://bucket/private/profiles/avatar.webp',
+      },
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(store.values.profiles['customer-1'].city, 'Sanaa');
+    assert.deepEqual(
+      store.values.profiles['customer-1'].delivery_addresses,
+      [{ id: 'home', city: 'Sanaa' }],
+    );
+    assert.equal(
+      store.values.profiles['customer-1'].profile_image,
+      'gs://bucket/private/profiles/avatar.webp',
+    );
+    assert.equal(store.values.profiles['customer-1'].auth_uid, 'uid-customer');
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('profile patch rechecks ownership before recovering an aborted transaction', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+          city: 'Old city',
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+    abortFirstTransaction: true,
+    authUidOnTransactionAbort: 'uid-other',
+  });
+  try {
+    const result = await request(server, 'profiles/customer-1', {
+      method: 'PATCH',
+      token: 'customer-token',
+      body: { city: 'Sanaa' },
+    });
+
+    assert.equal(result.status, 403);
+    assert.equal(result.body.error_code, 'forbidden');
+    assert.equal(store.values.profiles['customer-1'].city, 'Old city');
+    assert.equal(store.values.profiles['customer-1'].auth_uid, 'uid-other');
   } finally {
     await closeServer(server);
   }
