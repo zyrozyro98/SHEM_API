@@ -81,6 +81,18 @@ async function startDatabaseApp({
   return { server, store };
 }
 
+function closeServer(server) {
+  return new Promise((resolve, reject) => {
+    server.close((error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
 async function request(server, path, {
   method = 'GET',
   token,
@@ -285,7 +297,7 @@ test('phone migration preserves UID and moves customer data and references', asy
       'new-customer-auth-uid',
     );
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
 
@@ -459,7 +471,7 @@ test('admin merchant transfer moves operational and financial records safely', a
     assert.deepEqual(sourceOrders.body, {});
     assert.equal(targetProducts.body.product1.merchant_id, targetId);
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
 
@@ -520,9 +532,65 @@ test('merchant transfer is admin-only and does not overwrite withdrawal records'
       sourceId,
     );
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
+
+for (const role of ['merchant', 'driver']) {
+  test(`verified signup may create a ${role} profile`, async () => {
+    const phoneKey = '967771111111';
+    const uid = `signup-${role}-uid`;
+    const { server, store } = await startDatabaseApp({
+      users: {
+        'signup-token': {
+          uid,
+          profile_id: phoneKey,
+          role: 'customer',
+          otp_verified: true,
+          otp_signup: true,
+        },
+      },
+    });
+
+    try {
+      const extra = role === 'merchant'
+        ? {
+            shop_category: 'fashion',
+            shop_name: 'Test Shop',
+            shop_location: 'Sanaa',
+          }
+        : {
+            vehicle_type: 'motorcycle',
+            plate_number: '12345',
+            license_photo: 'gs://test-bucket/private/driver-licenses/license.webp',
+          };
+      const result = await request(server, `profiles/${phoneKey}`, {
+        method: 'PUT',
+        token: 'signup-token',
+        body: {
+          id: phoneKey,
+          full_name: `Test ${role}`,
+          phone: '+967771111111',
+          role,
+          city: 'Sanaa',
+          address: 'Test address',
+          auth_uid: uid,
+          password_hash: 'test-password-hash',
+          profile_image: null,
+          is_verified: false,
+          email_verified: false,
+          created_at: new Date().toISOString(),
+          ...extra,
+        },
+      });
+
+      assert.equal(result.status, 200);
+      assert.equal(store.values.profiles[phoneKey].role, role);
+    } finally {
+      await closeServer(server);
+    }
+  });
+}
 
 test('verified signup with a released phone may create a profile using a fresh UID', async () => {
   const phoneKey = '967771111111';
@@ -564,7 +632,7 @@ test('verified signup with a released phone may create a profile using a fresh U
     assert.equal(result.status, 200);
     assert.equal(store.values.profiles[phoneKey].auth_uid, uid);
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
 
@@ -610,7 +678,7 @@ test('Google profile creation requires the verified Google identity in the token
     assert.equal(result.status, 200);
     assert.equal(store.values.profiles[phoneKey].google_uid, uid);
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
 
@@ -656,7 +724,7 @@ test('a verified signup UID cannot create another phone profile', async () => {
     assert.equal(result.status, 403);
     assert.equal(store.values.profiles[secondPhoneKey], undefined);
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
 
@@ -746,7 +814,7 @@ test('phone migration moves merchant and driver keyed references', async () => {
         assert.equal(store.values.driver_preferences[oldProfileId], undefined);
       }
     } finally {
-      server.close();
+      await closeServer(server);
     }
   }
 });
@@ -879,7 +947,7 @@ test('phone migration removes owned merchant phone aliases and releases the old 
     assert.equal(replacementMerchant.status, 200);
     assert.equal(store.values.profiles[oldPhoneKey].role, 'merchant');
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
 
@@ -933,7 +1001,7 @@ test('phone migration refuses to remove a phone alias owned by another user', as
     );
     assert.equal(store.values.profiles['967772222222'], undefined);
   } finally {
-    server.close();
+    await closeServer(server);
   }
 });
 
@@ -1214,7 +1282,7 @@ test('database gateway allows anonymous catalog and public merchant reads only',
       },
     });
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1264,7 +1332,7 @@ test('customer profile reads expose only public merchant fields for other profil
     );
     assert.equal(allProfiles.body['customer-1'], undefined);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1316,7 +1384,7 @@ test('drivers can read only their own preferences', async () => {
     assert.equal(otherPreferences.status, 403);
     assert.equal(allPreferences.status, 403);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1373,7 +1441,7 @@ test('customer notifications accept profile and Firebase UID recipients', async 
     assert.equal(uidRead.body.is_read, true);
     assert.equal(uidDelete.status, 200);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1427,7 +1495,7 @@ test('admin deleting an order removes every matching notification', async () => 
     assert.equal(store.values.notifications['customer-cod'], undefined);
     assert.ok(store.values.notifications['other-order']);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1504,7 +1572,85 @@ test('notification recipients can only update their own read status', async () =
     assert.equal(store.values.notifications['notification-1'], undefined);
     assert.equal(deleteOtherNotification.status, 403);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
+  }
+});
+
+test('notification actions use the authenticated recipient and preserve others',
+    async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+        },
+      },
+      auth_index: {
+        'uid-customer': { profile_id: 'customer-1', role: 'customer' },
+      },
+      notifications: {
+        'profile-notification': {
+          profile_id: 'customer-1',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+        'legacy-uid-notification': {
+          profile_id: 'old-profile-id',
+          user_id: 'uid-customer',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+        'other-notification': {
+          profile_id: 'customer-2',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/database`;
+  const send = async (path, method) => {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { Authorization: 'Bearer customer-token' },
+    });
+    return { status: response.status, body: await response.json() };
+  };
+
+  try {
+    const marked = await send(
+      '/notifications/legacy-uid-notification/read',
+      'PATCH',
+    );
+    assert.equal(marked.status, 200);
+    assert.equal(
+      store.values.notifications['legacy-uid-notification'].is_read,
+      true,
+    );
+    const markedOther = await send(
+      '/notifications/other-notification/read',
+      'PATCH',
+    );
+    assert.equal(markedOther.status, 404);
+    assert.equal(
+      store.values.notifications['other-notification'].is_read,
+      false,
+    );
+
+    const cleared = await send('/notifications', 'DELETE');
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.body.deleted_count, 2);
+    assert.equal(store.values.notifications['profile-notification'], undefined);
+    assert.equal(
+      store.values.notifications['legacy-uid-notification'],
+      undefined,
+    );
+    assert.ok(store.values.notifications['other-notification']);
+  } finally {
+    await closeServer(server);
   }
 });
 
@@ -1618,7 +1764,7 @@ test('public product reads hide unpublished products and private fields', async 
       },
     });
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1643,7 +1789,7 @@ test('public product rating reads expose only an aggregate summary', async () =>
 
     assert.deepEqual(result.body, { average: 4.5, count: 2 });
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1713,7 +1859,190 @@ test('customer can update their profile but cannot change protected identity fie
     assert.equal(unrelatedProfileField.status, 403);
     assert.equal(authIndexUpdate.status, 403);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
+  }
+});
+
+test('a profile owner can remove their linked Google identity fields', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: customer.uid,
+          auth_provider: 'google',
+          google_uid: customer.uid,
+          google_email: 'customer@example.com',
+          email: 'customer@example.com',
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+  });
+  try {
+    const result = await request(server, 'profiles/customer-1', {
+      method: 'PATCH',
+      token: 'customer-token',
+      body: {
+        auth_provider: null,
+        google_uid: null,
+        google_email: null,
+      },
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(store.values.profiles['customer-1'].auth_provider, undefined);
+    assert.equal(store.values.profiles['customer-1'].google_uid, undefined);
+    assert.equal(store.values.profiles['customer-1'].google_email, undefined);
+    assert.equal(
+      store.values.profiles['customer-1'].email,
+      'customer@example.com',
+    );
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('Google identity removal cannot be combined with unrelated protected changes', async () => {
+  const { server } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: customer.uid,
+          auth_provider: 'google',
+          google_uid: customer.uid,
+          google_email: 'customer@example.com',
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+  });
+  try {
+    const result = await request(server, 'profiles/customer-1', {
+      method: 'PATCH',
+      token: 'customer-token',
+      body: {
+        auth_provider: null,
+        google_uid: null,
+        google_email: null,
+        auth_uid: 'another-user',
+      },
+    });
+
+    assert.equal(result.status, 403);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('customer profile updates use the auth-index profile despite a duplicate legacy alias', async () => {
+  const uid = 'customer-auth-uid';
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'legacy-alias': {
+          id: 'legacy-alias',
+          role: 'customer',
+          auth_uid: uid,
+        },
+        'current-profile': {
+          id: 'current-profile',
+          role: 'customer',
+          auth_uid: uid,
+          city: 'Old city',
+        },
+      },
+      auth_index: {
+        [uid]: { profile_id: 'current-profile' },
+      },
+    },
+    users: {
+      'stale-customer-token': {
+        uid,
+        profile_id: 'legacy-alias',
+        role: 'customer',
+      },
+    },
+  });
+
+  try {
+    const result = await request(server, 'profiles/current-profile', {
+      method: 'PATCH',
+      token: 'stale-customer-token',
+      body: {
+        city: 'New city',
+        profile_image: 'https://example.test/customer.webp',
+      },
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(store.values.profiles['current-profile'].city, 'New city');
+    assert.equal(
+      store.values.profiles['current-profile'].profile_image,
+      'https://example.test/customer.webp',
+    );
+    assert.equal(store.values.profiles['legacy-alias'].city, undefined);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('merchant can update store details when the stored profile id is stale', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'merchant-1': {
+          id: 'legacy-profile-id',
+          role: 'merchant',
+          auth_uid: 'uid-merchant',
+          shop_name: 'Old name',
+        },
+      },
+    },
+    users: {
+      'merchant-token': {
+        uid: 'uid-merchant',
+        profile_id: 'merchant-1',
+        role: 'merchant',
+      },
+    },
+  });
+  try {
+    const update = await request(server, 'profiles/merchant-1', {
+      method: 'PATCH',
+      token: 'merchant-token',
+      body: {
+        shop_name: 'New name',
+        shop_banner: 'gs://bucket/private/profiles/uid-merchant/banner.webp',
+        profile_image: 'gs://bucket/private/profiles/uid-merchant/avatar.webp',
+      },
+    });
+    const changeIdentity = await request(server, 'profiles/merchant-1', {
+      method: 'PATCH',
+      token: 'merchant-token',
+      body: { id: 'another-profile-id' },
+    });
+
+    assert.equal(update.status, 200);
+    assert.equal(store.values.profiles['merchant-1'].shop_name, 'New name');
+    assert.equal(
+      store.values.profiles['merchant-1'].shop_banner,
+      'gs://bucket/private/profiles/uid-merchant/banner.webp',
+    );
+    assert.equal(
+      store.values.profiles['merchant-1'].profile_image,
+      'gs://bucket/private/profiles/uid-merchant/avatar.webp',
+    );
+    assert.equal(
+      store.values.profiles['merchant-1'].id,
+      'legacy-profile-id',
+    );
+    assert.equal(changeIdentity.status, 403);
+  } finally {
+    await closeServer(server);
   }
 });
 
@@ -1851,7 +2180,7 @@ test('database gateway rejects stale or forged role claims', async () => {
 
     assert.equal(result.status, 401);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1876,7 +2205,7 @@ test('Firebase users without verified signup claims cannot create a profile', as
     assert.equal(result.status, 403);
     assert.equal(store.values.profiles?.['google-uid'], undefined);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -1915,7 +2244,38 @@ test('customer order reads are limited to their own orders and omit delivery sec
       },
     });
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
+  }
+});
+
+test('merchant order reads return an empty map when no orders exist', async () => {
+  const { server } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'merchant-1': {
+          id: 'merchant-1',
+          role: 'merchant',
+          auth_uid: 'uid-merchant',
+        },
+      },
+    },
+    users: {
+      'merchant-token': {
+        uid: 'uid-merchant',
+        profile_id: 'merchant-1',
+        role: 'merchant',
+      },
+    },
+  });
+  try {
+    const result = await request(server, 'orders', {
+      token: 'merchant-token',
+    });
+
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, {});
+  } finally {
+    await closeServer(server);
   }
 });
 
@@ -1986,7 +2346,7 @@ test('public wallet data omits server-only fields and pending promotions', async
     });
     assert.deepEqual(Object.keys(promotions.body), ['visible']);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2037,7 +2397,7 @@ test('checkout settings expose only public currency and payment-wallet fields',
         enabled: true,
       });
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await closeServer(server);
     }
   },
 );
@@ -2070,7 +2430,7 @@ test('customer cannot create an order through generic database writes', async ()
     assert.equal(result.status, 403);
     assert.equal(store.values.orders, undefined);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2130,7 +2490,7 @@ test('merchant product creation always starts pending and unavailable', async ()
       'merchant-1',
     );
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2180,7 +2540,7 @@ test('merchant product creation rejects mismatched ownership and invalid prices'
     assert.equal(invalidPrice.status, 403);
     assert.equal(store.values.products, undefined);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2220,7 +2580,7 @@ test('merchant product updates reject negative stock', async () => {
     assert.equal(result.status, 403);
     assert.equal(store.values.products['product-1'].stock, 5);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2256,7 +2616,7 @@ test('checkout creates a server-priced order and customer mirror atomically',
         'customer-1',
       );
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await closeServer(server);
     }
   },
 );
@@ -2277,7 +2637,7 @@ test('checkout rejects when the selected address has no saved coordinates',
       assert.equal(result.body.error_code, 'delivery_coordinates_required');
       assert.equal(store.values.orders, undefined);
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await closeServer(server);
     }
   },
 );
@@ -2298,7 +2658,7 @@ test('checkout rejects client price changes and does not create an order',
       assert.equal(result.body.error_code, 'checkout_price_changed');
       assert.equal(store.values.orders, undefined);
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await closeServer(server);
     }
   },
 );
@@ -2330,7 +2690,7 @@ test('checkout validates wallet settings and creates pending-payment orders',
       assert.equal(result.body.payment_wallet_id, 'bank');
       assert.equal(result.body.payment_wallet_name, 'Test Bank');
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await closeServer(server);
     }
   },
 );
@@ -2365,7 +2725,7 @@ test('checkout converts fixed discounts and commissions using the saved rate',
       assert.equal(result.body.items[0].total_yer, 14630);
       assert.equal(result.body.commission, 1330);
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await closeServer(server);
     }
   },
 );
@@ -2415,7 +2775,7 @@ test('payment proof submission updates the proof and order atomically', async ()
       'customer-1',
     );
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
     if (originalRepository === undefined) {
       delete process.env.GITHUB_REPOSITORY;
     } else {
@@ -2453,7 +2813,7 @@ test('payment proof submission rejects untrusted images and orders', async () =>
     assert.equal(unownedOrder.body.error_code, 'order_not_owned');
     assert.equal(store.values.payment_proofs, undefined);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
     if (originalRepository === undefined) {
       delete process.env.GITHUB_REPOSITORY;
     } else {
@@ -2507,7 +2867,7 @@ test('customer payment method changes update the order and mirror', async () => 
       'customer-1',
     );
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2569,7 +2929,7 @@ test('customer payment method changes validate wallet and proof state', async ()
       'wallet',
     );
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2655,7 +3015,7 @@ test('refund requests are server-snapshotted and written to both indexes', async
       undefined,
     );
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2697,7 +3057,7 @@ test('refund creation rejects unowned orders and invalid item indexes', async ()
     assert.equal(invalidIndex.status, 400);
     assert.equal(store.values.refund_requests, undefined);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2795,7 +3155,7 @@ test('admin refund review validates amount and updates both indexes', async () =
     const repeated = await reviewRefundRequest(server);
     assert.equal(repeated.status, 409);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -2932,7 +3292,7 @@ test('admin payment proof review validates and updates all records', async () =>
     assert.equal(mismatchedOrder.status, 409);
     assert.equal(store.values.payment_proofs['proof-3'].status, 'pending');
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });
 
@@ -3161,6 +3521,6 @@ test('merchant withdrawals use server balance and admin-only status transitions'
       [201, 409],
     );
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeServer(server);
   }
 });

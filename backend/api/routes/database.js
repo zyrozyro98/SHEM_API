@@ -128,6 +128,12 @@ const merchantProfileFields = new Set([
   'shop_wallets',
   'shop_banner',
 ]);
+const driverProfileFields = new Set([
+  ...customerProfileFields,
+  'vehicle_type',
+  'plate_number',
+  'license_photo',
+]);
 const customerOrderFields = new Set([
   'status',
   'updated_at',
@@ -616,12 +622,39 @@ function validProfileWrite(path, caller, current, next) {
       (caller.otpSignup !== true || caller.claimedProfileId !== parts[1])) {
     return false;
   }
-  const allowedFields = caller.role === 'merchant'
-    ? merchantProfileFields
-    : customerProfileFields;
+  const allowedFields = isCreate
+    ? new Set([
+        ...customerProfileFields,
+        ...merchantProfileFields,
+        ...driverProfileFields,
+      ])
+    : caller.role === 'merchant'
+      ? merchantProfileFields
+      : caller.role === 'driver'
+        ? driverProfileFields
+        : customerProfileFields;
   const changed = current ? changedKeys(current, next) : new Set(Object.keys(next));
+  const googleIdentityFields = new Set([
+    'auth_provider',
+    'google_uid',
+    'google_email',
+  ]);
+  const currentAuthUid = current?.auth_uid ?? current?.authUid;
+  const isGoogleUnlink = Boolean(
+    current &&
+    changed.size > 0 &&
+    [...changed].every((key) => googleIdentityFields.has(key)) &&
+    String(currentAuthUid ?? '') === caller.uid &&
+    (
+      current.auth_provider === 'google' ||
+      String(current.google_uid ?? '') === caller.uid ||
+      String(current.google_email ?? '').trim()
+    ) &&
+    [...googleIdentityFields].every((key) => next[key] == null),
+  );
   if ([...changed].some((key) =>
     !allowedFields.has(key) &&
+    !(isGoogleUnlink && googleIdentityFields.has(key)) &&
     !(isCreate && ['id', 'role', 'auth_uid', 'password_hash',
       'auth_provider', 'google_email', 'google_uid', 'created_at',
       'is_verified', 'email_verified', 'phone', 'email']
@@ -644,8 +677,12 @@ function validProfileWrite(path, caller, current, next) {
       String(next.id ?? caller.profileId) !== caller.profileId) {
     return false;
   }
-  if (isCreate && caller.role !== 'customer') return false;
-  if (isCreate && String(next.role ?? 'customer') !== 'customer') return false;
+  if (isCreate &&
+      !['customer', 'merchant', 'driver'].includes(
+        String(next.role ?? 'customer').trim().toLowerCase(),
+      )) {
+    return false;
+  }
   if (isCreate && next.is_verified === true) return false;
   const hasGoogleIdentity = next.auth_provider === 'google' ||
     next.google_uid != null ||
@@ -666,7 +703,6 @@ function validProfileWrite(path, caller, current, next) {
   if (current && String(next.role ?? current.role) !== current.role) {
     return false;
   }
-  const currentAuthUid = current?.auth_uid ?? current?.authUid;
   const nextAuthUid = next.auth_uid ?? next.authUid ?? currentAuthUid;
   if (current && String(nextAuthUid ?? caller.uid) !==
       String(currentAuthUid ?? caller.uid)) {

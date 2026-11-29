@@ -15,6 +15,8 @@ async function startAuthApp(dependencies = {}) {
     resolveProfile: async () => ({ profileId: '', profile: null }),
     syncAuthIndex: async () => {},
     syncVerifiedEmail: async () => {},
+    updateGoogleLink: async () => {},
+    findProfileByGoogleIdentity: async () => null,
     updateCustomClaims: async () => {},
     updateProfilePassword: async () => {},
     updateAuthPassword: async () => {},
@@ -669,7 +671,7 @@ test('session sync grants claims only for a profile linked to the Firebase UID',
   }
 });
 
-test('Google session sync rejects an email owned by an unlinked profile', async () => {
+test('Google session sync detects a Google identity linked to another profile', async () => {
   const server = await startAuthApp({
     verifyIdToken: async () => ({
       uid: 'unlinked-google-uid',
@@ -678,9 +680,12 @@ test('Google session sync rejects an email owned by an unlinked profile', async 
       firebase: { sign_in_provider: 'google.com' },
     }),
     resolveProfile: async () => ({ profileId: '', profile: null }),
-    findProfileByVerifiedEmail: async () => ({
+    findProfileByGoogleIdentity: async () => ({
       profileId: 'existing-phone-key',
-      profile: { auth_uid: 'phone-account-uid' },
+      profile: {
+        auth_uid: 'phone-account-uid',
+        google_uid: 'unlinked-google-uid',
+      },
     }),
   });
 
@@ -696,6 +701,153 @@ test('Google session sync rejects an email owned by an unlinked profile', async 
 
     assert.equal(response.status, 409);
     assert.equal(result.error_code, 'google_account_link_required');
+  } finally {
+    server.close();
+  }
+});
+
+test('Google session sync directs a user with a matching phone profile to link Google', async () => {
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'new-google-uid',
+      email: 'customer@example.com',
+      email_verified: true,
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+    resolveProfile: async () => ({ profileId: '', profile: null }),
+    findProfileByGoogleIdentity: async () => null,
+    findProfileByVerifiedEmail: async () => ({
+      profileId: 'phone-profile',
+      profile: { auth_uid: 'phone-user', email: 'customer@example.com' },
+    }),
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/sync-session`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer unlinked-google-token' },
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 409);
+    assert.equal(result.error_code, 'google_account_link_required');
+  } finally {
+    server.close();
+  }
+});
+
+test('Google linking stores the verified identity on the signed-in profile', async () => {
+  const updatedLinks = [];
+  const profile = {
+    id: 'customer-profile',
+    auth_uid: 'phone-user',
+    role: 'customer',
+  };
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'phone-user',
+      email: 'google@example.com',
+      email_verified: true,
+      firebase: {
+        sign_in_provider: 'custom',
+        identities: { 'google.com': ['google-user'] },
+      },
+    }),
+    resolveProfile: async () => ({
+      profileId: 'customer-profile',
+      profile,
+    }),
+    findProfileByGoogleIdentity: async () => null,
+    updateGoogleLink: async (...args) => updatedLinks.push(args),
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/link-google`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer linked-google-token' },
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(result.success, true);
+    assert.deepEqual(updatedLinks, [
+      ['customer-profile', 'phone-user', 'google@example.com'],
+    ]);
+  } finally {
+    server.close();
+  }
+});
+
+test('Google linking rejects an identity already used by another profile', async () => {
+  let updateCalled = false;
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'phone-user',
+      email: 'google@example.com',
+      email_verified: true,
+      firebase: {
+        identities: { 'google.com': ['google-user'] },
+      },
+    }),
+    resolveProfile: async () => ({
+      profileId: 'customer-profile',
+      profile: { auth_uid: 'phone-user', role: 'customer' },
+    }),
+    findProfileByGoogleIdentity: async () => ({
+      profileId: 'another-profile',
+      profile: { auth_uid: 'another-user' },
+    }),
+    updateGoogleLink: async () => {
+      updateCalled = true;
+    },
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/link-google`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer linked-google-token' },
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 409);
+    assert.equal(result.error_code, 'google_account_already_linked');
+    assert.equal(updateCalled, false);
+  } finally {
+    server.close();
+  }
+});
+
+test('Google linking requires a verified Google identity', async () => {
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'phone-user',
+      email: 'google@example.com',
+      email_verified: false,
+      firebase: { sign_in_provider: 'password' },
+    }),
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/link-google`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer phone-token' },
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 403);
+    assert.equal(result.error_code, 'verified_google_account_required');
   } finally {
     server.close();
   }

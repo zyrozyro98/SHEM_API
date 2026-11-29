@@ -180,6 +180,25 @@ function createFirebaseDependencies() {
     }
     return null;
   };
+  const findProfileByGoogleIdentity = async (uid, email) => {
+    const normalizedEmail = String(email ?? '').trim().toLowerCase();
+    const snapshot = await getFirebaseDatabase().ref('profiles').once('value');
+    const profiles = snapshot.val();
+    if (!profiles || typeof profiles !== 'object') return null;
+    for (const [profileId, profile] of Object.entries(profiles)) {
+      const linkedUid = String(profile?.google_uid ?? '').trim();
+      const linkedEmail = String(profile?.google_email ?? '')
+        .trim()
+        .toLowerCase();
+      if (
+        linkedUid === uid ||
+        (normalizedEmail && linkedEmail === normalizedEmail)
+      ) {
+        return { profileId, profile };
+      }
+    }
+    return null;
+  };
 
   return {
     readProfile,
@@ -227,6 +246,7 @@ function createFirebaseDependencies() {
       return { profileId: '', profile: null, authIndex };
     },
     findProfileByVerifiedEmail,
+    findProfileByGoogleIdentity,
     syncAuthIndex: (uid, profileId, profile) =>
       getFirebaseDatabase().ref().update({
         [`auth_index/${uid}/phone`]: profile.phone ?? null,
@@ -242,6 +262,15 @@ function createFirebaseDependencies() {
         .set(verification),
     syncVerifiedEmail: (profileId, email) =>
       getFirebaseDatabase().ref(`profiles/${profileId}`).update({
+        email,
+        email_verified: true,
+        pending_email: null,
+      }),
+    updateGoogleLink: (profileId, uid, email) =>
+      getFirebaseDatabase().ref(`profiles/${profileId}`).update({
+        auth_provider: 'google',
+        google_uid: uid,
+        google_email: email,
         email,
         email_verified: true,
         pending_email: null,
@@ -270,9 +299,11 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     verifyIdToken,
     resolveProfile,
     findProfileByVerifiedEmail = async () => null,
+    findProfileByGoogleIdentity = async () => null,
     syncAuthIndex,
     storePhoneChangeVerification = async () => {},
     syncVerifiedEmail = async () => {},
+    updateGoogleLink = async () => {},
     updateCustomClaims,
     updateProfilePassword,
     updateAuthPassword,
@@ -588,7 +619,10 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         const verifiedEmail = String(user.email ?? '').trim().toLowerCase();
         if (isGoogleProvider && user.email_verified === true &&
             verifiedEmail &&
-            await findProfileByVerifiedEmail(verifiedEmail)) {
+            (
+              await findProfileByGoogleIdentity(user.uid, verifiedEmail) ||
+              await findProfileByVerifiedEmail(verifiedEmail)
+            )) {
           return res.status(409).json({
             error_code: 'google_account_link_required',
           });
@@ -634,6 +668,70 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         error_code: status === 503
           ? 'auth_not_configured'
           : 'session_sync_failed',
+      });
+    }
+  });
+
+  router.post('/link-google', async (req, res) => {
+    const authorization = req.headers.authorization ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(authorization);
+    if (!match) {
+      return res.status(401).json({ error_code: 'authentication_required' });
+    }
+
+    try {
+      const user = await verifyIdToken(match[1]);
+      const isGoogleProvider =
+        user.firebase?.sign_in_provider === 'google.com' ||
+        (Array.isArray(user.firebase?.identities?.['google.com']) &&
+          user.firebase.identities['google.com'].length > 0);
+      const email = String(user.email ?? '').trim().toLowerCase();
+      if (!isGoogleProvider || user.email_verified !== true || !email) {
+        return res.status(403).json({
+          error_code: 'verified_google_account_required',
+        });
+      }
+
+      const { profileId, profile } = await resolveProfile(user.uid, user);
+      if (!profile || !profileId) {
+        return res.status(404).json({ error_code: 'account_not_found' });
+      }
+      const linkedUid = String(profile.auth_uid ?? profile.authUid ?? '').trim();
+      const ownsProfile = linkedUid
+        ? linkedUid === user.uid
+        : user.uid === profileId ||
+          String(user.profile_id ?? '').trim() === profileId;
+      if (!ownsProfile) {
+        return res.status(403).json({ error_code: 'forbidden' });
+      }
+
+      const existing = await findProfileByGoogleIdentity(user.uid, email);
+      const existingUid = String(
+        existing?.profile?.auth_uid ?? existing?.profile?.authUid ?? '',
+      ).trim();
+      if (
+        existing &&
+        String(existing.profileId ?? '').trim() !== profileId &&
+        existingUid !== user.uid
+      ) {
+        return res.status(409).json({
+          error_code: 'google_account_already_linked',
+        });
+      }
+
+      await updateGoogleLink(profileId, user.uid, email);
+      return res.json({
+        success: true,
+        profile_id: profileId,
+        email,
+      });
+    } catch (error) {
+      console.error('Google account linking failed:', error.code ?? 'unknown');
+      const status = error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED' ? 503 : 500;
+      return res.status(status).json({
+        error_code: status === 503
+          ? 'auth_not_configured'
+          : 'google_account_link_failed',
       });
     }
   });
