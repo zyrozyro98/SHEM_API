@@ -3683,6 +3683,66 @@ function createDatabaseRouter({
     }
   });
 
+  router.get('/notifications', async (req, res) => {
+    let caller;
+    try {
+      caller = await getCaller(req);
+    } catch (error) {
+      console.error(
+        'Notification list authentication failed:',
+        error.code ?? error.message,
+      );
+      return res.status(401).json({ error_code: 'invalid_authentication' });
+    }
+    if (!caller) {
+      return res.status(401).json({
+        error_code: 'authentication_required',
+      });
+    }
+
+    const recipientFields = [
+      ['profile_id', caller.profileId],
+      ['profileId', caller.profileId],
+      ['user_id', caller.uid],
+      ['userId', caller.uid],
+      ['recipient_id', caller.profileId],
+      ['recipientId', caller.profileId],
+    ].filter(([, recipientId]) => recipientId);
+
+    try {
+      const snapshots = await Promise.all(
+        recipientFields.map(([field, recipientId]) =>
+          database()
+            .ref('notifications')
+            .orderByChild(field)
+            .equalTo(recipientId)
+            .once('value'),
+        ),
+      );
+      const notifications = new Map();
+      for (const snapshot of snapshots) {
+        const values = snapshot.val();
+        if (!values || typeof values !== 'object' || Array.isArray(values)) {
+          continue;
+        }
+        for (const [id, notification] of Object.entries(values)) {
+          if (notificationBelongsToCaller(notification, caller)) {
+            notifications.set(id, notification);
+          }
+        }
+      }
+      return res.json(Object.fromEntries(notifications));
+    } catch (error) {
+      console.error(
+        'Notification list read failed:',
+        error.code ?? error.message,
+      );
+      return res.status(500).json({
+        error_code: 'notification_list_failed',
+      });
+    }
+  });
+
   router.patch('/notifications/:notificationId/read', async (req, res) => {
     let caller;
     try {

@@ -16,6 +16,7 @@ function createDatabase(
 ) {
   const values = clone(initial);
   let shouldAbortFirstTransaction = abortFirstTransaction;
+  const queries = [];
   const getAt = (path) => path
     ? path.split('/').reduce(
         (value, segment) => value?.[segment],
@@ -37,9 +38,32 @@ function createDatabase(
   };
   return {
     values,
+    queries,
     ref(path = '') {
-      return {
-        once: async () => ({ val: () => clone(getAt(path) ?? null) }),
+      let childKey;
+      let expectedValue;
+      const reference = {
+        once: async () => {
+          const value = getAt(path);
+          const filtered = childKey && value && typeof value === 'object'
+            ? Object.fromEntries(
+                Object.entries(value).filter(([, entry]) =>
+                  String(entry?.[childKey] ?? '') ===
+                    String(expectedValue ?? ''),
+                ),
+              )
+            : value;
+          return { val: () => clone(filtered ?? null) };
+        },
+        orderByChild: (key) => {
+          childKey = key;
+          queries.push({ path, field: key });
+          return reference;
+        },
+        equalTo: (value) => {
+          expectedValue = value;
+          return reference;
+        },
         update: async (updates) => {
           for (const [updatePath, next] of Object.entries(updates)) {
             setAt(path ? `${path}/${updatePath}` : updatePath, next);
@@ -74,6 +98,7 @@ function createDatabase(
           };
         },
       };
+      return reference;
     },
   };
 }
@@ -1596,6 +1621,50 @@ test('notification recipients can only update their own read status', async () =
     assert.equal(deleteOwnNotification.status, 200);
     assert.equal(store.values.notifications['notification-1'], undefined);
     assert.equal(deleteOtherNotification.status, 403);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('notification list query returns only the authenticated recipient records',
+    async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+        },
+      },
+      auth_index: {
+        'uid-customer': { profile_id: 'customer-1', role: 'customer' },
+      },
+      notifications: {
+        own: { profile_id: 'customer-1', title: 'Own' },
+        legacy: { user_id: 'uid-customer', title: 'Legacy own' },
+        other: { profile_id: 'customer-2', title: 'Other' },
+      },
+    },
+    users: { 'customer-token': customer },
+  });
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/database/notifications`,
+      { headers: { Authorization: 'Bearer customer-token' } },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(Object.keys(result).sort(), ['legacy', 'own']);
+    assert.ok(store.queries.some(
+      (query) =>
+        query.path === 'notifications' && query.field === 'profile_id',
+    ));
+    assert.ok(store.queries.some(
+      (query) =>
+        query.path === 'notifications' && query.field === 'user_id',
+    ));
   } finally {
     await closeServer(server);
   }
