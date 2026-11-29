@@ -3712,16 +3712,48 @@ function createDatabaseRouter({
     }
 
     try {
-      const result = await database()
-        .ref(`notifications/${notificationId}`)
-        .transaction((current) => {
-          if (!notificationBelongsToCaller(current, caller)) return;
-          return { ...current, is_read: true };
-        }, undefined, false);
+      const notificationRef = database()
+        .ref(`notifications/${notificationId}`);
+      const markRead = (current) => {
+        if (!notificationBelongsToCaller(current, caller)) return;
+        return { ...current, is_read: true };
+      };
+      let result = await notificationRef.transaction(
+        markRead,
+        undefined,
+        false,
+      );
       if (!result.committed) {
-        return res.status(404).json({
-          error_code: 'notification_not_found',
-        });
+        const latestSnapshot = await notificationRef.once('value');
+        const latest = latestSnapshot.val();
+        if (!notificationBelongsToCaller(latest, caller)) {
+          return res.status(404).json({
+            error_code: 'notification_not_found',
+          });
+        }
+        if (latest.is_read === true) {
+          return res.json({ success: true });
+        }
+
+        result = await notificationRef.transaction(
+          markRead,
+          undefined,
+          false,
+        );
+        if (!result.committed) {
+          const confirmedSnapshot = await notificationRef.once('value');
+          const confirmed = confirmedSnapshot.val();
+          if (!notificationBelongsToCaller(confirmed, caller)) {
+            return res.status(404).json({
+              error_code: 'notification_not_found',
+            });
+          }
+          if (confirmed.is_read !== true) {
+            return res.status(412).json({
+              error_code: 'precondition_failed',
+            });
+          }
+        }
       }
       return res.json({ success: true });
     } catch (error) {

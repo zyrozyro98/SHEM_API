@@ -1757,6 +1757,47 @@ test('notification actions use the authenticated recipient and preserve others',
   }
 });
 
+test('marking a notification read retries an aborted transaction', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+        },
+      },
+      auth_index: {
+        'uid-customer': { profile_id: 'customer-1', role: 'customer' },
+      },
+      notifications: {
+        'notification-1': {
+          profile_id: 'customer-1',
+          recipient_role: 'customer',
+          is_read: false,
+        },
+      },
+    },
+    users: { 'customer-token': customer },
+    abortFirstTransaction: true,
+  });
+  try {
+    const baseUrl =
+      `http://127.0.0.1:${server.address().port}/database`;
+    const response = await fetch(
+      `${baseUrl}/notifications/notification-1/read`,
+      {
+        method: 'PATCH',
+        headers: { Authorization: 'Bearer customer-token' },
+      },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(store.values.notifications['notification-1'].is_read, true);
+  } finally {
+    await closeServer(server);
+  }
+});
+
 test('public product reads hide unpublished products and private fields', async () => {
   const { server } = await startDatabaseApp({
     initial: {
