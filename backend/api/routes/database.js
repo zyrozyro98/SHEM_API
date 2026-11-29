@@ -150,6 +150,18 @@ const driverOrderFields = new Set([
   'updated_at',
   'driver_note',
 ]);
+const dispatcherOrderFields = new Set([
+  'driver_name',
+  'courier_name',
+  'driver_status',
+  'driver_assigned_at',
+  'driver_id',
+  'driver_phone',
+  'dispatcher_id',
+  'dispatcher_name',
+  'dispatcher_assigned_at',
+  'eta',
+]);
 const merchantProductFields = new Set([
   'name',
   'alternative_names',
@@ -337,6 +349,13 @@ function isAdmin(caller) {
   return caller.role === 'admin';
 }
 
+function normalizeRole(role) {
+  const normalized = String(role ?? '').trim().toLowerCase();
+  return ['central_dispatcher', 'manager'].includes(normalized)
+    ? 'dispatcher'
+    : normalized;
+}
+
 function orderHasMerchant(order, profileId) {
   if (String(order.merchant_id ?? order.merchantId ?? '') === profileId) {
     return true;
@@ -361,6 +380,25 @@ function orderBelongsToCaller(order, caller) {
   return caller.role === 'dispatcher';
 }
 
+function orderHasAssignedDriver(order) {
+  const driverId = String(order?.driver_id ?? order?.driverId ?? '').trim();
+  const driverPhone = String(
+    order?.driver_phone ?? order?.driverPhone ?? '',
+  ).trim();
+  const driverName = String(
+    order?.courier_name ?? order?.driver_name ?? '',
+  ).trim().toLowerCase();
+  const unassignedNames = new Set([
+    '',
+    'غير مخصص',
+    'غير مخصص بعد',
+    'غير معين',
+    'unassigned',
+  ]);
+  return driverId !== '' || driverPhone !== '' ||
+    !unassignedNames.has(driverName);
+}
+
 function publicProfile(profile) {
   if (!profile || typeof profile !== 'object' ||
       String(profile.role ?? '').toLowerCase() !== 'merchant' ||
@@ -372,6 +410,70 @@ function publicProfile(profile) {
       .filter((key) => Object.prototype.hasOwnProperty.call(profile, key))
       .map((key) => [key, profile[key]]),
   );
+}
+
+function dispatcherProfiles(profiles, orders, caller) {
+  const relatedProfileIds = new Set();
+  const closedStatuses = new Set(['delivered', 'cancelled', 'rejected']);
+  const dispatchableStatuses = new Set(['accepted', 'confirmed', 'preparing']);
+  for (const order of Object.values(orders ?? {})) {
+    if (!order || typeof order !== 'object') continue;
+    const status = String(order.status ?? '');
+    const assignedDispatcher = String(
+      order.dispatcher_id ?? order.assigned_by_dispatcher_id ?? '',
+    ).trim();
+    const isAwaitingDispatch =
+      dispatchableStatuses.has(status) && !orderHasAssignedDriver(order);
+    const isAssignedToCaller =
+      assignedDispatcher === caller.profileId &&
+      !closedStatuses.has(status) &&
+      orderHasAssignedDriver(order);
+    if (!isAwaitingDispatch && !isAssignedToCaller) continue;
+    for (const id of [
+      order.customer_id ?? order.customerId,
+      order.driver_id ?? order.driverId,
+      order.merchant_id ?? order.merchantId,
+    ]) {
+      const profileId = String(id ?? '').trim();
+      if (profileId) relatedProfileIds.add(profileId);
+    }
+    for (const item of Array.isArray(order.items) ? order.items : []) {
+      const merchantId = String(
+        item?.merchant_id ?? item?.merchantId ?? '',
+      ).trim();
+      if (merchantId) relatedProfileIds.add(merchantId);
+    }
+  }
+
+  const profileFields = {
+    driver: [
+      'id',
+      'role',
+      'full_name',
+      'phone',
+      'is_available',
+      'vehicle_type',
+      'region',
+    ],
+    customer: ['id', 'role', 'full_name', 'phone', 'address'],
+    merchant: ['id', 'role', 'full_name', 'phone', 'shop_name'],
+  };
+  const result = {};
+  for (const [id, profile] of Object.entries(profiles ?? {})) {
+    if (!profile || typeof profile !== 'object') continue;
+    const role = String(profile.role ?? '').trim().toLowerCase();
+    if (role === 'driver' && profile.is_archived === true) continue;
+    if (role !== 'driver' && !relatedProfileIds.has(id)) continue;
+    const fields = profileFields[role];
+    if (!fields) continue;
+    result[id] = Object.fromEntries(
+      fields
+        .filter((field) => Object.prototype.hasOwnProperty.call(profile, field))
+        .map((field) => [field, profile[field]]),
+    );
+    result[id].id ??= id;
+  }
+  return result;
 }
 
 function productIsPublished(product) {
@@ -597,6 +699,10 @@ function canReadPrivatePath(path, caller, value) {
     case 'driver_preferences':
       return caller.role === 'driver' &&
         parts.length >= 2 &&
+        parts[1] === caller.profileId;
+    case 'dispatcher_starred_orders':
+      return caller.role === 'dispatcher' &&
+        parts.length === 2 &&
         parts[1] === caller.profileId;
     default:
       return false;
@@ -932,12 +1038,32 @@ function validOrderWrite(path, caller, current, next) {
     return false;
   }
   if (!orderBelongsToCaller(current, caller)) return false;
+  const updates = changedKeys(current, next);
+  if (caller.role === 'dispatcher') {
+    const dispatchableStatuses = new Set([
+      'accepted',
+      'confirmed',
+      'preparing',
+    ]);
+    return isMainOrder &&
+      dispatchableStatuses.has(String(current.status ?? '')) &&
+      !orderHasAssignedDriver(current) &&
+      next.status === current.status &&
+      String(next.dispatcher_id ?? '') === caller.profileId &&
+      String(next.driver_id ?? '').trim() !== '' &&
+      String(next.driver_phone ?? '').trim() !== '' &&
+      String(next.driver_name ?? '').trim() !== '' &&
+      next.driver_status === 'assigned' &&
+      (!Object.prototype.hasOwnProperty.call(next, 'eta') ||
+        typeof next.eta === 'string' && next.eta.length <= 100) &&
+      [...updates].some((key) => key === 'driver_id') &&
+      [...updates].every((key) => dispatcherOrderFields.has(key));
+  }
   const allowed = caller.role === 'merchant'
     ? merchantOrderFields
     : caller.role === 'driver'
       ? driverOrderFields
       : customerOrderFields;
-  const updates = changedKeys(current, next);
   if ([...updates].some((key) => !allowed.has(key))) return false;
   if (caller.role === 'customer') {
     return next.status === 'cancelled' &&
@@ -971,6 +1097,41 @@ function validOrderWrite(path, caller, current, next) {
   };
   return (driverTransitions[String(current.status ?? '')] ?? [])
     .includes(String(next.status ?? ''));
+}
+
+function normalizeDispatcherOrderWrite(
+  path,
+  caller,
+  next,
+  driverProfile,
+  assignedAt,
+) {
+  const parts = path.split('/');
+  if (
+    caller.role !== 'dispatcher' ||
+    parts[0] !== 'orders' ||
+    parts.length !== 2 ||
+    !next ||
+    typeof next !== 'object' ||
+    Array.isArray(next) ||
+    !driverProfile
+  ) {
+    return next;
+  }
+  const driverId = String(next.driver_id ?? '').trim();
+  const driverName = String(driverProfile.full_name ?? '').trim();
+  return {
+    ...next,
+    driver_id: driverId,
+    driver_name: driverName,
+    courier_name: driverName,
+    driver_phone: String(driverProfile.phone ?? '').trim(),
+    driver_status: 'assigned',
+    driver_assigned_at: assignedAt,
+    dispatcher_id: caller.profileId,
+    dispatcher_name: caller.profileName,
+    dispatcher_assigned_at: assignedAt,
+  };
 }
 
 function normalizedMerchantProductCreate(path, caller, next) {
@@ -1083,6 +1244,17 @@ function canWrite(path, caller, current, next) {
         );
     case 'driver_preferences':
       return caller.role === 'driver' && parts[1] === caller.profileId;
+    case 'dispatcher_starred_orders':
+      return caller.role === 'dispatcher' &&
+        parts.length === 2 &&
+        parts[1] === caller.profileId &&
+        next != null &&
+        typeof next === 'object' &&
+        !Array.isArray(next) &&
+        Object.entries(next).every(([orderId, starred]) =>
+          /^[^.#$\[\]\/\u0000-\u001f\u007f]{1,128}$/.test(orderId) &&
+          starred === true
+        );
     case 'merchant_withdrawal_requests':
       return false;
     default:
@@ -1963,7 +2135,7 @@ function createDatabaseRouter({
     if (!match) return null;
     const token = await verifyIdToken(match[1]);
     if (!token?.uid) return null;
-    const claimedRole = String(token.role ?? '').trim().toLowerCase();
+    const claimedRole = normalizeRole(token.role);
     if (claimedRole &&
         !['customer', 'merchant', 'driver', 'dispatcher', 'admin']
           .includes(claimedRole)) {
@@ -2022,7 +2194,7 @@ function createDatabaseRouter({
     }
     let role = claimedRole;
     if (profile) {
-      const currentRole = String(profile.role ?? '').trim().toLowerCase();
+      const currentRole = normalizeRole(profile.role);
       const linkedUid = String(profile.auth_uid ?? profile.authUid ?? '').trim();
       if (
         !currentRole ||
@@ -2055,6 +2227,7 @@ function createDatabaseRouter({
       role,
       profileId,
       claimedProfileId,
+      profileName: String(profile?.full_name ?? profile?.name ?? '').trim(),
       emailVerified: token.email_verified === true,
       email: token.email,
       otpSignup: token.otp_signup === true,
@@ -3715,6 +3888,15 @@ function createDatabaseRouter({
 
         if (parts[0] === 'profiles') {
           if (isAdmin(caller)) return res.json(value);
+          if (parts.length === 1 && caller.role === 'dispatcher') {
+            const ordersSnapshot = await database()
+              .ref('orders').once('value');
+            return res.json(dispatcherProfiles(
+              value,
+              ordersSnapshot.val(),
+              caller,
+            ));
+          }
           if (parts.length === 1 && value && typeof value === 'object') {
             return res.json(Object.fromEntries(
               Object.entries(value)
@@ -3736,11 +3918,41 @@ function createDatabaseRouter({
 
       const currentSnapshot = await ref.once('value');
       const current = currentSnapshot.val();
-      const next = req.method === 'DELETE'
+      let next = req.method === 'DELETE'
         ? null
         : req.method === 'PATCH'
           ? applyPatch(current, req.body)
           : req.body;
+      let dispatcherDriver = null;
+      const dispatcherOrderPath = caller.role === 'dispatcher' &&
+        path.split('/')[0] === 'orders' &&
+        path.split('/').length === 2;
+      const requestedDriverId = String(next?.driver_id ?? '').trim();
+      const dispatcherAssignedAt = new Date().toISOString();
+      if (dispatcherOrderPath && requestedDriverId) {
+        const driverSnapshot = await database()
+          .ref(`profiles/${requestedDriverId}`).once('value');
+        dispatcherDriver = driverSnapshot.val();
+        const driverPhone = String(dispatcherDriver?.phone ?? '').trim();
+        const isAvailable = dispatcherDriver?.is_available === true ||
+          String(dispatcherDriver?.is_available ?? '').toLowerCase() === 'true';
+        if (
+          String(dispatcherDriver?.role ?? '').toLowerCase() !== 'driver' ||
+          dispatcherDriver?.is_archived === true ||
+          !isAvailable ||
+          !driverPhone ||
+          !String(dispatcherDriver?.full_name ?? '').trim()
+        ) {
+          return res.status(403).json({ error_code: 'forbidden' });
+        }
+        next = normalizeDispatcherOrderWrite(
+          path,
+          caller,
+          next,
+          dispatcherDriver,
+          dispatcherAssignedAt,
+        );
+      }
 
       if (
         req.method === 'PUT' &&
@@ -3769,11 +3981,18 @@ function createDatabaseRouter({
               .digest('hex')}"`) {
           return;
         }
-        const transactionNext = req.method === 'DELETE'
+        const transactionNextValue = req.method === 'DELETE'
           ? null
           : req.method === 'PATCH'
             ? applyPatch(latestValue, req.body)
             : req.body;
+        const transactionNext = normalizeDispatcherOrderWrite(
+          path,
+          caller,
+          transactionNextValue,
+          dispatcherDriver,
+          dispatcherAssignedAt,
+        );
         if (
           path.split('/')[0] === 'products' &&
           caller.role === 'merchant' &&

@@ -3524,3 +3524,257 @@ test('merchant withdrawals use server balance and admin-only status transitions'
     await closeServer(server);
   }
 });
+
+test('dispatchers resolve their server profile and receive scoped dispatch access',
+    async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'dispatcher-profile': {
+          id: 'dispatcher-profile',
+          role: 'manager',
+          auth_uid: 'uid-dispatcher',
+          full_name: 'Dispatch Manager',
+        },
+        'central-profile': {
+          id: 'central-profile',
+          role: 'central_dispatcher',
+          auth_uid: 'uid-central',
+          full_name: 'Central Dispatcher',
+        },
+        'driver-1': {
+          id: 'driver-1',
+          role: 'driver',
+          full_name: 'Available Driver',
+          phone: '+967700000001',
+          is_available: true,
+          vehicle_type: 'motorcycle',
+          license_photo: 'private-license-url',
+        },
+        'driver-2': {
+          id: 'driver-2',
+          role: 'driver',
+          full_name: 'Unavailable Driver',
+          phone: '+967700000002',
+          is_available: false,
+        },
+        'driver-archived': {
+          id: 'driver-archived',
+          role: 'driver',
+          full_name: 'Archived Driver',
+          phone: '+967700000006',
+          is_available: true,
+          is_archived: true,
+        },
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          full_name: 'Order Customer',
+          phone: '+967700000003',
+          address: 'Dispatch address',
+          password_hash: 'private-customer-data',
+        },
+        'unrelated-customer': {
+          id: 'unrelated-customer',
+          role: 'customer',
+          full_name: 'Unrelated Customer',
+          phone: '+967700000004',
+        },
+        'merchant-1': {
+          id: 'merchant-1',
+          role: 'merchant',
+          full_name: 'Order Merchant',
+          phone: '+967700000005',
+          shop_name: 'Shop',
+          password_hash: 'private-merchant-data',
+        },
+      },
+      auth_index: {
+        'uid-dispatcher': {
+          profile_id: 'dispatcher-profile',
+          role: 'manager',
+        },
+        'uid-central': {
+          profile_id: 'central-profile',
+          role: 'central_dispatcher',
+        },
+      },
+      orders: {
+        'order-1': {
+          id: 'order-1',
+          status: 'preparing',
+          customer_id: 'customer-1',
+          merchant_id: 'merchant-1',
+          driver_id: '',
+          driver_phone: '',
+          driver_name: 'غير مخصص',
+          courier_name: 'غير مخصص',
+        },
+        'order-2': {
+          id: 'order-2',
+          status: 'accepted',
+          customer_id: 'customer-1',
+          driver_id: '',
+          driver_phone: '',
+          driver_name: 'غير مخصص',
+          courier_name: 'غير مخصص',
+        },
+        'order-3': {
+          id: 'order-3',
+          status: 'confirmed',
+          customer_id: 'customer-1',
+          driver_id: '',
+          driver_phone: '',
+          driver_name: 'غير مخصص',
+          courier_name: 'غير مخصص',
+        },
+      },
+      dispatcher_starred_orders: {
+        'dispatcher-profile': {},
+      },
+    },
+    users: {
+      'dispatcher-token': {
+        uid: 'uid-dispatcher',
+        profile_id: 'stale-local-dispatcher-id',
+        role: 'manager',
+      },
+      'central-token': {
+        uid: 'uid-central',
+        profile_id: 'stale-central-id',
+        role: 'central_dispatcher',
+      },
+    },
+  });
+
+  try {
+    const orders = await request(server, 'orders', {
+      token: 'dispatcher-token',
+    });
+    assert.equal(orders.status, 200);
+    assert.ok(orders.body['order-1']);
+
+    const profiles = await request(server, 'profiles', {
+      token: 'dispatcher-token',
+    });
+    assert.equal(profiles.status, 200);
+    assert.deepEqual(Object.keys(profiles.body).sort(), [
+      'customer-1',
+      'driver-1',
+      'driver-2',
+      'merchant-1',
+    ]);
+    assert.equal(profiles.body['driver-1'].license_photo, undefined);
+    assert.equal(profiles.body['customer-1'].password_hash, undefined);
+    assert.equal(profiles.body['merchant-1'].password_hash, undefined);
+    assert.equal(profiles.body['unrelated-customer'], undefined);
+
+    const ownStars = await request(
+      server,
+      'dispatcher_starred_orders/dispatcher-profile',
+      { token: 'dispatcher-token' },
+    );
+    const otherStars = await request(
+      server,
+      'dispatcher_starred_orders/central-profile',
+      { token: 'dispatcher-token' },
+    );
+    assert.equal(ownStars.status, 200);
+    assert.equal(otherStars.status, 403);
+
+    const starOtherDispatcher = await request(
+      server,
+      'dispatcher_starred_orders/central-profile',
+      {
+        method: 'PATCH',
+        token: 'dispatcher-token',
+        body: { 'order-1': true },
+      },
+    );
+    assert.equal(starOtherDispatcher.status, 403);
+
+    const starred = await request(
+      server,
+      'dispatcher_starred_orders/dispatcher-profile',
+      {
+        method: 'PATCH',
+        token: 'dispatcher-token',
+        body: { 'order-1': true },
+      },
+    );
+    assert.equal(starred.status, 200);
+    assert.equal(
+      store.values.dispatcher_starred_orders['dispatcher-profile']['order-1'],
+      true,
+    );
+
+    const originalOrder = store.values.orders['order-1'];
+    const assigned = await request(server, 'orders/order-1', {
+      method: 'PUT',
+      token: 'dispatcher-token',
+      body: {
+        ...originalOrder,
+        driver_id: 'driver-1',
+        driver_phone: 'forged-phone',
+        driver_name: 'Forged Name',
+        courier_name: 'Forged Name',
+        driver_status: 'assigned',
+        driver_assigned_at: 'client-time',
+        dispatcher_id: 'stale-local-dispatcher-id',
+        dispatcher_name: 'Forged Dispatcher',
+        dispatcher_assigned_at: 'client-time',
+        eta: 'soon',
+      },
+    });
+    assert.equal(assigned.status, 200);
+    assert.equal(store.values.orders['order-1'].dispatcher_id,
+      'dispatcher-profile');
+    assert.equal(store.values.orders['order-1'].dispatcher_name,
+      'Dispatch Manager');
+    assert.equal(store.values.orders['order-1'].driver_name,
+      'Available Driver');
+    assert.equal(store.values.orders['order-1'].driver_phone,
+      '+967700000001');
+    assert.notEqual(
+      store.values.orders['order-1'].dispatcher_assigned_at,
+      'client-time',
+    );
+
+    const unavailableAssignment = await request(server, 'orders/order-2', {
+      method: 'PUT',
+      token: 'dispatcher-token',
+      body: {
+        ...store.values.orders['order-2'],
+        driver_id: 'driver-2',
+        driver_phone: '+967700000002',
+        driver_name: 'Unavailable Driver',
+        courier_name: 'Unavailable Driver',
+        driver_status: 'assigned',
+      },
+    });
+    assert.equal(unavailableAssignment.status, 403);
+    assert.equal(store.values.orders['order-2'].driver_id, '');
+
+    const archivedAssignment = await request(server, 'orders/order-3', {
+      method: 'PUT',
+      token: 'dispatcher-token',
+      body: {
+        ...store.values.orders['order-3'],
+        driver_id: 'driver-archived',
+        driver_phone: '+967700000006',
+        driver_name: 'Archived Driver',
+        courier_name: 'Archived Driver',
+        driver_status: 'assigned',
+      },
+    });
+    assert.equal(archivedAssignment.status, 403);
+    assert.equal(store.values.orders['order-3'].driver_id, '');
+
+    const centralOrders = await request(server, 'orders', {
+      token: 'central-token',
+    });
+    assert.equal(centralOrders.status, 200);
+  } finally {
+    await closeServer(server);
+  }
+});
