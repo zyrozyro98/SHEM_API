@@ -781,6 +781,19 @@ test('media upload stores promotion images in the promotions directory', async (
   assert.match(result.body.url, /raw\.githubusercontent\.com.+\.png$/);
 });
 
+test('media upload stores public storefront images in their own directory', async () => {
+  const result = await postMedia({
+    bytes: Buffer.from('shop banner'),
+    contentType: 'image/webp',
+    mediaType: 'storefronts',
+    fileName: 'shop.webp',
+  });
+
+  assert.equal(result.status, 201);
+  assert.match(result.githubRequest.url, /assets\/storefronts\/.+\.webp$/);
+  assert.match(result.body.url, /raw\.githubusercontent\.com.+\.webp$/);
+});
+
 test('media upload rejects videos for promotion images', async () => {
   const bytes = Buffer.alloc(32);
   Buffer.from('ftyp').copy(bytes, 4);

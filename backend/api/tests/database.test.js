@@ -533,6 +533,7 @@ test('verified signup with a released phone may create a profile using a fresh U
         uid,
         profile_id: phoneKey,
         role: 'customer',
+        otp_verified: true,
         otp_signup: true,
       },
     },
@@ -546,8 +547,14 @@ test('verified signup with a released phone may create a profile using a fresh U
         id: phoneKey,
         full_name: 'Customer',
         phone: '+967771111111',
+        email: null,
         role: 'customer',
+        city: 'Sanaa',
+        address: 'Test address',
+        current_location: null,
         auth_uid: uid,
+        password_hash: 'test-password-hash',
+        profile_image: null,
         email_verified: false,
         is_verified: false,
         created_at: new Date().toISOString(),
@@ -741,6 +748,192 @@ test('phone migration moves merchant and driver keyed references', async () => {
     } finally {
       server.close();
     }
+  }
+});
+
+test('phone migration removes owned merchant phone aliases and releases the old number', async () => {
+  const oldPhoneKey = '967771111111';
+  const oldProfileId = 'merchant-profile';
+  const newProfileId = '967772222222';
+  const uid = 'merchant-auth-uid';
+  const searchReferenceUpdates = [];
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        [oldPhoneKey]: {
+          id: oldPhoneKey,
+          phone: `+${oldPhoneKey}`,
+          role: 'merchant',
+          auth_uid: uid,
+          shop_name: 'Legacy alias',
+          shop_description: 'Preserved legacy details',
+        },
+        [oldProfileId]: {
+          id: oldProfileId,
+          phone: `+${oldPhoneKey}`,
+          role: 'merchant',
+          auth_uid: uid,
+          shop_name: 'Current shop',
+        },
+        'admin-profile': {
+          id: 'admin-profile',
+          role: 'admin',
+          auth_uid: 'admin-uid',
+        },
+      },
+      auth_index: {
+        [uid]: { profile_id: oldProfileId, phone: `+${oldPhoneKey}` },
+      },
+      phone_change_verifications: {
+        [uid]: {
+          verification_id: 'cccccccccccccccccccccccccccccccc',
+          uid,
+          profile_id: oldProfileId,
+          phone: '+967772222222',
+          phone_key: newProfileId,
+          expires_at_ms: Date.now() + 60_000,
+        },
+      },
+      products: {
+        product1: { merchant_id: oldProfileId },
+        product2: { merchant_id: oldPhoneKey },
+      },
+      merchant_withdrawals: {
+        [oldProfileId]: { request1: { merchant_id: oldProfileId } },
+        [oldPhoneKey]: { request2: { merchant_id: oldPhoneKey } },
+      },
+      product_ratings: {
+        product1: {
+          [oldProfileId]: {
+            rating1: { profile_id: oldProfileId, rating: 5 },
+          },
+          [oldPhoneKey]: {
+            rating2: { profile_id: oldPhoneKey, rating: 4 },
+          },
+        },
+      },
+    },
+    updateMerchantSearchReferences: async (sourceId, targetId) => {
+      searchReferenceUpdates.push([sourceId, targetId]);
+      return [];
+    },
+    users: {
+      'phone-change-token': {
+        uid,
+        profile_id: oldProfileId,
+        role: 'merchant',
+      },
+      'admin-token': {
+        uid: 'admin-uid',
+        profile_id: 'admin-profile',
+        role: 'admin',
+      },
+    },
+  });
+
+  try {
+    const result = await changePhoneRequest(server);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.profile.id, newProfileId);
+    assert.deepEqual(searchReferenceUpdates, [
+      [oldProfileId, newProfileId],
+      [oldPhoneKey, newProfileId],
+    ]);
+    assert.equal(store.values.profiles[oldProfileId], undefined);
+    assert.equal(store.values.profiles[oldPhoneKey], undefined);
+    assert.equal(store.values.profiles[newProfileId].id, newProfileId);
+    assert.equal(
+      store.values.profiles[newProfileId].shop_description,
+      'Preserved legacy details',
+    );
+    assert.equal(store.values.products.product1.merchant_id, newProfileId);
+    assert.equal(store.values.products.product2.merchant_id, newProfileId);
+    assert.deepEqual(
+      Object.keys(store.values.merchant_withdrawals[newProfileId]).sort(),
+      ['request1', 'request2'],
+    );
+    assert.equal(store.values.merchant_withdrawals[oldProfileId], undefined);
+    assert.equal(store.values.merchant_withdrawals[oldPhoneKey], undefined);
+    assert.deepEqual(
+      Object.keys(store.values.product_ratings.product1[newProfileId]).sort(),
+      ['rating1', 'rating2'],
+    );
+    assert.equal(store.values.product_ratings.product1[oldProfileId], undefined);
+    assert.equal(store.values.product_ratings.product1[oldPhoneKey], undefined);
+
+    const replacementMerchant = await request(
+      server,
+      `profiles/${oldPhoneKey}`,
+      {
+        method: 'PUT',
+        token: 'admin-token',
+        body: {
+          id: oldPhoneKey,
+          full_name: 'New merchant',
+          phone: `+${oldPhoneKey}`,
+          role: 'merchant',
+          is_verified: true,
+        },
+      },
+    );
+    assert.equal(replacementMerchant.status, 200);
+    assert.equal(store.values.profiles[oldPhoneKey].role, 'merchant');
+  } finally {
+    server.close();
+  }
+});
+
+test('phone migration refuses to remove a phone alias owned by another user', async () => {
+  const oldPhoneKey = '967771111111';
+  const oldProfileId = 'merchant-profile';
+  const uid = 'merchant-auth-uid';
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        [oldProfileId]: {
+          id: oldProfileId,
+          phone: `+${oldPhoneKey}`,
+          role: 'merchant',
+          auth_uid: uid,
+        },
+        [oldPhoneKey]: {
+          id: oldPhoneKey,
+          phone: `+${oldPhoneKey}`,
+          role: 'customer',
+          auth_uid: 'another-user-uid',
+        },
+      },
+      phone_change_verifications: {
+        [uid]: {
+          verification_id: 'dddddddddddddddddddddddddddddddd',
+          uid,
+          profile_id: oldProfileId,
+          phone: '+967772222222',
+          phone_key: '967772222222',
+          expires_at_ms: Date.now() + 60_000,
+        },
+      },
+    },
+    users: {
+      'phone-change-token': {
+        uid,
+        profile_id: oldProfileId,
+        role: 'merchant',
+      },
+    },
+  });
+
+  try {
+    const result = await changePhoneRequest(server);
+    assert.equal(result.status, 409);
+    assert.equal(store.values.profiles[oldProfileId].auth_uid, uid);
+    assert.equal(
+      store.values.profiles[oldPhoneKey].auth_uid,
+      'another-user-uid',
+    );
+    assert.equal(store.values.profiles['967772222222'], undefined);
+  } finally {
+    server.close();
   }
 });
 
@@ -1519,6 +1712,114 @@ test('customer can update their profile but cannot change protected identity fie
     assert.equal(emailUpdate.status, 403);
     assert.equal(unrelatedProfileField.status, 403);
     assert.equal(authIndexUpdate.status, 403);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('customer profile updates use the auth-index profile despite a duplicate legacy alias', async () => {
+  const uid = 'customer-auth-uid';
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'legacy-alias': {
+          id: 'legacy-alias',
+          role: 'customer',
+          auth_uid: uid,
+        },
+        'current-profile': {
+          id: 'current-profile',
+          role: 'customer',
+          auth_uid: uid,
+          city: 'Old city',
+        },
+      },
+      auth_index: {
+        [uid]: { profile_id: 'current-profile' },
+      },
+    },
+    users: {
+      'stale-customer-token': {
+        uid,
+        profile_id: 'legacy-alias',
+        role: 'customer',
+      },
+    },
+  });
+
+  try {
+    const result = await request(server, 'profiles/current-profile', {
+      method: 'PATCH',
+      token: 'stale-customer-token',
+      body: {
+        city: 'New city',
+        profile_image: 'https://example.test/customer.webp',
+      },
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(store.values.profiles['current-profile'].city, 'New city');
+    assert.equal(
+      store.values.profiles['current-profile'].profile_image,
+      'https://example.test/customer.webp',
+    );
+    assert.equal(store.values.profiles['legacy-alias'].city, undefined);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('merchant can update store details when the stored profile id is stale', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'merchant-1': {
+          id: 'legacy-profile-id',
+          role: 'merchant',
+          auth_uid: 'uid-merchant',
+          shop_name: 'Old name',
+        },
+      },
+    },
+    users: {
+      'merchant-token': {
+        uid: 'uid-merchant',
+        profile_id: 'merchant-1',
+        role: 'merchant',
+      },
+    },
+  });
+  try {
+    const update = await request(server, 'profiles/merchant-1', {
+      method: 'PATCH',
+      token: 'merchant-token',
+      body: {
+        shop_name: 'New name',
+        shop_banner: 'gs://bucket/private/profiles/uid-merchant/banner.webp',
+        profile_image: 'gs://bucket/private/profiles/uid-merchant/avatar.webp',
+      },
+    });
+    const changeIdentity = await request(server, 'profiles/merchant-1', {
+      method: 'PATCH',
+      token: 'merchant-token',
+      body: { id: 'another-profile-id' },
+    });
+
+    assert.equal(update.status, 200);
+    assert.equal(store.values.profiles['merchant-1'].shop_name, 'New name');
+    assert.equal(
+      store.values.profiles['merchant-1'].shop_banner,
+      'gs://bucket/private/profiles/uid-merchant/banner.webp',
+    );
+    assert.equal(
+      store.values.profiles['merchant-1'].profile_image,
+      'gs://bucket/private/profiles/uid-merchant/avatar.webp',
+    );
+    assert.equal(
+      store.values.profiles['merchant-1'].id,
+      'legacy-profile-id',
+    );
+    assert.equal(changeIdentity.status, 403);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

@@ -31,7 +31,7 @@ Available endpoints:
 - `POST /media/switch-sessions` - create a saved account session for an authenticated Firebase user
 - `POST /media/switch-sessions/restore` - restore an account session and refresh its idle expiry
 - `POST /media/switch-sessions/revoke` - revoke a saved account session
-- `POST /media/upload` - upload an authenticated product, receipt, promotion, profile, or wallet image to GitHub (product MP4 videos are also supported)
+- `POST /media/upload` - upload an authenticated product, receipt, promotion, storefront, profile, or wallet image to GitHub (product MP4 videos are also supported)
 - `DELETE /accounts/:profileId` - delete a customer, merchant, or non-admin account after password reauthentication and order checks
 
 Account-switch session secrets are stored on the device using secure storage; the

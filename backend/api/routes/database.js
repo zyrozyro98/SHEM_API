@@ -640,6 +640,7 @@ function validProfileWrite(path, caller, current, next) {
     return false;
   }
   if (!isPhoneAliasPath &&
+      changed.has('id') &&
       String(next.id ?? caller.profileId) !== caller.profileId) {
     return false;
   }
@@ -781,18 +782,21 @@ const phoneMigrationRoots = {
   ],
 };
 
-function rewriteProfileReferences(value, oldProfileId, newProfileId, oldPhone, newPhone) {
+function rewriteProfileReferences(value, oldProfileIds, newProfileId, oldPhone, newPhone) {
   if (Array.isArray(value)) {
     return value.map((item) =>
-      rewriteProfileReferences(item, oldProfileId, newProfileId, oldPhone, newPhone)
+      rewriteProfileReferences(item, oldProfileIds, newProfileId, oldPhone, newPhone)
     );
   }
   if (!value || typeof value !== 'object') return value;
+  const sourceProfileIds = new Set(
+    Array.isArray(oldProfileIds) ? oldProfileIds : [oldProfileIds],
+  );
 
   return Object.fromEntries(Object.entries(value).map(([key, child]) => {
     if (
       profileReferenceFields.has(key) &&
-      String(child ?? '') === oldProfileId
+      sourceProfileIds.has(String(child ?? ''))
     ) {
       return [key, newProfileId];
     }
@@ -806,7 +810,7 @@ function rewriteProfileReferences(value, oldProfileId, newProfileId, oldPhone, n
       key,
       rewriteProfileReferences(
         child,
-        oldProfileId,
+        oldProfileIds,
         newProfileId,
         oldPhone,
         newPhone,
@@ -1941,6 +1945,29 @@ function createDatabaseRouter({
     let profileId = '';
     let profile = null;
     if (profiles && typeof profiles === 'object') {
+      const preferredProfileIds = [
+        ...new Set([indexedProfileId, claimedProfileId].filter(Boolean)),
+      ];
+      for (const candidateId of preferredProfileIds) {
+        const candidate = profiles[candidateId];
+        if (!candidate) continue;
+        const linkedUid = String(
+          candidate.auth_uid ?? candidate.authUid ?? '',
+        ).trim();
+        if (
+          linkedUid === token.uid ||
+          (!linkedUid &&
+            (token.uid === candidateId ||
+              token.uid === String(candidate.id ?? '') ||
+              indexedProfileId === candidateId))
+        ) {
+          profileId = candidateId;
+          profile = candidate;
+          break;
+        }
+      }
+    }
+    if (!profile && profiles && typeof profiles === 'object') {
       for (const [candidateId, candidate] of Object.entries(profiles)) {
         const linkedUid = String(
           candidate?.auth_uid ?? candidate?.authUid ?? '',
@@ -2034,7 +2061,7 @@ function createDatabaseRouter({
     const newProfileRef = db.ref(`profiles/${newProfileId}`);
     let reservedProfile = false;
     let migrationCommitted = false;
-    let updatedMerchantProductIds = [];
+    const updatedMerchantSearchReferences = [];
     try {
       const [oldProfileSnapshot, existingProfileSnapshot, proofSnapshot] =
         await Promise.all([
@@ -2080,6 +2107,27 @@ function createDatabaseRouter({
       const snapshots = await Promise.all(
         roots.map((root) => db.ref(root).once('value')),
       );
+      const profiles = snapshots[roots.indexOf('profiles')].val() ?? {};
+      const oldPhoneKey = String(oldProfile.phone ?? '').replace(/\D/g, '');
+      const sourceProfileIds = [oldProfileId];
+      const phoneAlias = oldPhoneKey && oldPhoneKey !== oldProfileId
+        ? profiles[oldPhoneKey]
+        : null;
+      if (phoneAlias != null) {
+        const aliasUid = String(
+          phoneAlias.auth_uid ?? phoneAlias.authUid ?? '',
+        ).trim();
+        if (
+          String(phoneAlias.role ?? '').trim().toLowerCase() !== caller.role ||
+          aliasUid !== caller.uid
+        ) {
+          return res.status(409).json({
+            error_code: 'profile_reference_conflict',
+          });
+        }
+        sourceProfileIds.push(oldPhoneKey);
+      }
+
       const updates = {};
       for (let index = 0; index < roots.length; index += 1) {
         const root = roots[index];
@@ -2087,57 +2135,118 @@ function createDatabaseRouter({
         if (!value || typeof value !== 'object') continue;
 
         let before = value;
-        let after = rewriteProfileReferences(
-          value,
-          oldProfileId,
-          newProfileId,
-          String(oldProfile.phone ?? ''),
-          phone,
-        );
-        if (profileKeyedRoots.has(root) && value[oldProfileId] != null) {
-          if (value[newProfileId] != null) {
-            return res.status(409).json({
-              error_code: 'profile_reference_conflict',
-            });
-          }
-          updates[`${root}/${newProfileId}`] = rewriteProfileReferences(
-            value[oldProfileId],
-            oldProfileId,
+        let after = value;
+        for (const sourceProfileId of sourceProfileIds) {
+          after = rewriteProfileReferences(
+            after,
+            [sourceProfileId],
             newProfileId,
             String(oldProfile.phone ?? ''),
             phone,
           );
-          updates[`${root}/${oldProfileId}`] = null;
-          before = { ...value };
-          after = { ...after };
-          delete before[oldProfileId];
-          delete before[newProfileId];
-          delete after[oldProfileId];
-          delete after[newProfileId];
+        }
+        if (profileKeyedRoots.has(root)) {
+          const keyedSourceIds = sourceProfileIds.filter(
+            (sourceProfileId) => value[sourceProfileId] != null,
+          );
+          if (keyedSourceIds.length > 0) {
+            if (
+              value[newProfileId] != null &&
+              !sourceProfileIds.includes(newProfileId)
+            ) {
+              return res.status(409).json({
+                error_code: 'profile_reference_conflict',
+              });
+            }
+            const mergedValues = {};
+            for (const sourceProfileId of keyedSourceIds) {
+              const sourceValue = value[sourceProfileId];
+              if (
+                !sourceValue ||
+                typeof sourceValue !== 'object' ||
+                Array.isArray(sourceValue)
+              ) {
+                return res.status(409).json({
+                  error_code: 'profile_reference_conflict',
+                });
+              }
+              for (const [key, child] of Object.entries(sourceValue)) {
+                if (Object.prototype.hasOwnProperty.call(mergedValues, key)) {
+                  return res.status(409).json({
+                    error_code: 'profile_reference_conflict',
+                  });
+                }
+                mergedValues[key] = rewriteProfileReferences(
+                  child,
+                  sourceProfileIds,
+                  newProfileId,
+                  String(oldProfile.phone ?? ''),
+                  phone,
+                );
+              }
+              updates[`${root}/${sourceProfileId}`] = null;
+            }
+            updates[`${root}/${newProfileId}`] = mergedValues;
+            before = { ...value };
+            after = { ...after };
+            for (const sourceProfileId of sourceProfileIds) {
+              delete before[sourceProfileId];
+              delete after[sourceProfileId];
+            }
+            delete before[newProfileId];
+            delete after[newProfileId];
+          }
         }
         if (root === 'product_ratings') {
           before = { ...before };
           after = { ...after };
           for (const [productId, productRatings] of Object.entries(value)) {
-            if (
-              !productRatings ||
-              typeof productRatings !== 'object' ||
-              productRatings[oldProfileId] == null
-            ) {
+            if (!productRatings || typeof productRatings !== 'object' ||
+                Array.isArray(productRatings)) {
               continue;
             }
-            if (productRatings[newProfileId] != null) {
+            const ratingSourceIds = sourceProfileIds.filter(
+              (sourceProfileId) =>
+                productRatings[sourceProfileId] != null,
+            );
+            if (ratingSourceIds.length === 0) continue;
+            if (
+              productRatings[newProfileId] != null &&
+              !sourceProfileIds.includes(newProfileId)
+            ) {
               return res.status(409).json({
                 error_code: 'profile_reference_conflict',
               });
             }
+            const mergedRatings = {};
+            for (const sourceProfileId of ratingSourceIds) {
+              const ratings = productRatings[sourceProfileId];
+              if (!ratings || typeof ratings !== 'object' ||
+                  Array.isArray(ratings)) {
+                return res.status(409).json({
+                  error_code: 'profile_reference_conflict',
+                });
+              }
+              for (const [ratingId, rating] of Object.entries(ratings)) {
+                if (Object.prototype.hasOwnProperty.call(mergedRatings, ratingId)) {
+                  return res.status(409).json({
+                    error_code: 'profile_reference_conflict',
+                  });
+                }
+                mergedRatings[ratingId] = after[productId][sourceProfileId][ratingId];
+              }
+              updates[
+                `product_ratings/${productId}/${sourceProfileId}`
+              ] = null;
+            }
             updates[`product_ratings/${productId}/${newProfileId}`] =
-              after[productId][oldProfileId];
-            updates[`product_ratings/${productId}/${oldProfileId}`] = null;
+              mergedRatings;
             before[productId] = { ...productRatings };
             after[productId] = { ...after[productId] };
-            delete before[productId][oldProfileId];
-            delete after[productId][oldProfileId];
+            for (const sourceProfileId of sourceProfileIds) {
+              delete before[productId][sourceProfileId];
+              delete after[productId][sourceProfileId];
+            }
             delete before[productId][newProfileId];
             delete after[productId][newProfileId];
           }
@@ -2145,9 +2254,11 @@ function createDatabaseRouter({
         if (root === 'profiles') {
           before = { ...before };
           after = { ...after };
-          delete before[oldProfileId];
+          for (const sourceProfileId of sourceProfileIds) {
+            delete before[sourceProfileId];
+            delete after[sourceProfileId];
+          }
           delete before[newProfileId];
-          delete after[oldProfileId];
           delete after[newProfileId];
         }
         if (root === 'auth_index') {
@@ -2160,6 +2271,7 @@ function createDatabaseRouter({
       }
 
       const migratedProfile = {
+        ...(phoneAlias ?? {}),
         ...oldProfile,
         id: newProfileId,
         phone,
@@ -2191,15 +2303,25 @@ function createDatabaseRouter({
       }
 
       if (caller.role === 'merchant') {
-        updatedMerchantProductIds = await updateMerchantSearchReferences(
-          oldProfileId,
-          newProfileId,
-        );
+        for (const sourceProfileId of sourceProfileIds) {
+          const productIds = await updateMerchantSearchReferences(
+            sourceProfileId,
+            newProfileId,
+          );
+          if (productIds.length > 0) {
+            updatedMerchantSearchReferences.push({
+              previousProfileId: sourceProfileId,
+              productIds,
+            });
+          }
+        }
       }
-      updates[`profiles/${oldProfileId}`] = null;
+      for (const sourceProfileId of sourceProfileIds) {
+        updates[`profiles/${sourceProfileId}`] = null;
+      }
       updates[`auth_index/${caller.uid}`] = {
         phone,
-        email: oldProfile.email ?? null,
+        email: migratedProfile.email ?? null,
         profile_id: newProfileId,
         role: caller.role,
       };
@@ -2212,17 +2334,23 @@ function createDatabaseRouter({
     } catch (error) {
       if (
         caller.role === 'merchant' &&
-        updatedMerchantProductIds.length > 0 &&
+        updatedMerchantSearchReferences.length > 0 &&
         !migrationCommitted
       ) {
-        try {
-          await restoreMerchantSearchReferences(
-            newProfileId,
-            oldProfileId,
-            updatedMerchantProductIds,
-          );
-        } catch (restoreError) {
-          console.error('Merchant search reference rollback failed:', restoreError);
+        for (const { previousProfileId, productIds } of
+          updatedMerchantSearchReferences) {
+          try {
+            await restoreMerchantSearchReferences(
+              newProfileId,
+              previousProfileId,
+              productIds,
+            );
+          } catch (restoreError) {
+            console.error(
+              'Merchant search reference rollback failed:',
+              restoreError,
+            );
+          }
         }
       }
       if (reservedProfile && !migrationCommitted) {
