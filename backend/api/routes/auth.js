@@ -160,9 +160,12 @@ const verifyOtpWithNabdaOtp = async (phoneKey, otp) => {
   return true;
 };
 
-function createFirebaseDependencies() {
+function createFirebaseDependencies({
+  getOtpDatabase = getFirebaseDatabase,
+  verifyOtp = verifyOtpWithNabdaOtp,
+} = {}) {
   const otpChallengeReference = (phoneKey) =>
-    getFirebaseDatabase().ref(`auth_otp_challenges/${phoneKey}`);
+    getOtpDatabase().ref(`auth_otp_challenges/${phoneKey}`);
   const storeOtpChallenge = async (phoneKey, challenge) => {
     const result = await otpChallengeReference(phoneKey).transaction(
       (current) => {
@@ -244,7 +247,7 @@ function createFirebaseDependencies() {
     if (Number(challenge.attempts ?? 0) >= OTP_MAX_ATTEMPTS) {
       return { verified: false, code: 'OTP_ATTEMPTS_EXHAUSTED' };
     }
-    const verifiedWithProvider = await verifyOtpWithNabdaOtp(phoneKey, otp);
+    const verifiedWithProvider = await verifyOtp(phoneKey, otp);
     let resultCode;
     let transactionObservation = { calls: 0 };
     const result = await reference.transaction(
@@ -254,28 +257,27 @@ function createFirebaseDependencies() {
           challenge_present: Boolean(current),
           challenge_matches: Boolean(current && current.id === challenge.id),
           challenge_status: current?.status ?? null,
+          used_snapshot_fallback: !current,
         };
-        if (!current) {
-          resultCode = 'OTP_NOT_REQUESTED';
-          return;
-        }
-        if (current.id !== challenge.id) {
+        // A one-time read may not leave this value in RTDB's transaction cache.
+        const currentChallenge = current ?? challenge;
+        if (currentChallenge.id !== challenge.id) {
           resultCode = 'OTP_INVALID';
           return;
         }
-        if (current.status !== 'pending') {
-          resultCode = current.status === 'expired'
+        if (currentChallenge.status !== 'pending') {
+          resultCode = currentChallenge.status === 'expired'
             ? 'OTP_EXPIRED'
-            : current.status === 'locked'
+            : currentChallenge.status === 'locked'
               ? 'OTP_ATTEMPTS_EXHAUSTED'
               : 'OTP_INVALID';
           return;
         }
         const now = Date.now();
-        if (Number(current.expires_at_ms) <= now) {
+        if (Number(currentChallenge.expires_at_ms) <= now) {
           resultCode = 'OTP_EXPIRED';
           return {
-            ...current,
+            ...currentChallenge,
             status: 'expired',
           };
         }
@@ -283,17 +285,17 @@ function createFirebaseDependencies() {
         if (verifiedWithProvider) {
           resultCode = 'verified';
           return {
-            ...current,
+            ...currentChallenge,
             status: 'verified',
             verified_at_ms: now,
           };
         }
 
-        const attempts = Number(current.attempts ?? 0) + 1;
+        const attempts = Number(currentChallenge.attempts ?? 0) + 1;
         const locked = attempts >= OTP_MAX_ATTEMPTS;
         resultCode = locked ? 'OTP_ATTEMPTS_EXHAUSTED' : 'OTP_INVALID';
         return {
-          ...current,
+          ...currentChallenge,
           status: locked ? 'locked' : 'pending',
           attempts,
         };

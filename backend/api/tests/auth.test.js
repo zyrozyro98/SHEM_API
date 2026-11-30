@@ -54,6 +54,86 @@ test('production auth dependencies wire the Nabda OTP sender and challenge build
   assert.equal(typeof dependencies.findGoogleAuthUserByEmail, 'function');
 });
 
+test('OTP verification falls back to the read challenge when transaction cache is empty', async () => {
+  const challenge = {
+    id: 'existing-challenge',
+    status: 'pending',
+    attempts: 0,
+    expires_at_ms: Date.now() + 60_000,
+  };
+  let storedChallenge = challenge;
+  let transactionCalls = 0;
+  const database = {
+    ref: (path) => {
+      assert.equal(path, 'auth_otp_challenges/967771234567');
+      return {
+        once: async () => ({ val: () => challenge }),
+        transaction: async (update) => {
+          transactionCalls += 1;
+          const cachedUpdate = update(null);
+          assert.ok(cachedUpdate);
+          const serverUpdate = update(storedChallenge);
+          if (serverUpdate === undefined) {
+            return { committed: false, snapshot: { val: () => storedChallenge } };
+          }
+          storedChallenge = serverUpdate;
+          return { committed: true, snapshot: { val: () => storedChallenge } };
+        },
+      };
+    },
+  };
+  const dependencies = authRouter.createFirebaseDependencies({
+    getOtpDatabase: () => database,
+    verifyOtp: async () => true,
+  });
+
+  const result = await dependencies.verifyOtpChallenge(
+    '967771234567',
+    '123456',
+  );
+
+  assert.deepEqual(result, { verified: true });
+  assert.equal(storedChallenge.status, 'verified');
+  assert.equal(transactionCalls, 1);
+});
+
+test('OTP transaction fallback does not overwrite a newer challenge', async () => {
+  const originalChallenge = {
+    id: 'original-challenge',
+    status: 'pending',
+    attempts: 0,
+    expires_at_ms: Date.now() + 60_000,
+  };
+  const newerChallenge = {
+    ...originalChallenge,
+    id: 'newer-challenge',
+  };
+  let storedChallenge = newerChallenge;
+  const database = {
+    ref: () => ({
+      once: async () => ({ val: () => originalChallenge }),
+      transaction: async (update) => {
+        assert.ok(update(null));
+        const serverUpdate = update(storedChallenge);
+        assert.equal(serverUpdate, undefined);
+        return { committed: false, snapshot: { val: () => storedChallenge } };
+      },
+    }),
+  };
+  const dependencies = authRouter.createFirebaseDependencies({
+    getOtpDatabase: () => database,
+    verifyOtp: async () => true,
+  });
+
+  const result = await dependencies.verifyOtpChallenge(
+    '967771234567',
+    '123456',
+  );
+
+  assert.deepEqual(result, { verified: false, code: 'OTP_INVALID' });
+  assert.equal(storedChallenge.id, 'newer-challenge');
+});
+
 test('Google preflight returns verified signup details without creating an auth user', async () => {
   let authLookupAttempted = false;
   const server = await startAuthApp({
