@@ -62,6 +62,16 @@ const getNabdaOtpApiToken = () => {
   return apiToken;
 };
 
+const getOtpPhoneFingerprint = (phoneKey) => {
+  const key = String(process.env.NABDAOTP_API_TOKEN ?? '').trim();
+  if (!key) return 'unavailable';
+  return crypto
+    .createHmac('sha256', key)
+    .update(phoneKey)
+    .digest('hex')
+    .slice(0, 12);
+};
+
 const requestNabdaOtp = async (url, payload, operation) => {
   const apiToken = getNabdaOtpApiToken();
   try {
@@ -168,12 +178,19 @@ function createFirebaseDependencies() {
       false,
     );
     if (!result.committed) {
+      console.info('OTP request rejected by resend cooldown', {
+        phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
+      });
       throw new OtpVerificationError(
         'An OTP was requested too recently',
         'OTP_RATE_LIMITED',
         429,
       );
     }
+    console.info('OTP challenge persisted', {
+      phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
+      challenge_id: challenge.id,
+    });
   };
   const markOtpDeliveryFailed = async (phoneKey, challengeId) => {
     await otpChallengeReference(phoneKey).transaction(
@@ -193,8 +210,16 @@ function createFirebaseDependencies() {
     const snapshot = await reference.once('value');
     const challenge = snapshot.val();
     if (!challenge) {
+      console.error('OTP challenge missing during verification', {
+        phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
+      });
       return { verified: false, code: 'OTP_NOT_REQUESTED' };
     }
+    console.info('OTP challenge found during verification', {
+      phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
+      challenge_id: challenge.id,
+      status: challenge.status,
+    });
     if (challenge.status !== 'pending') {
       return {
         verified: false,
@@ -636,7 +661,10 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       await storeOtpChallenge(phoneKey, challenge);
       try {
         await sendOtpMessage(phone);
-        console.info('Nabda OTP WhatsApp send accepted');
+        console.info('Nabda OTP WhatsApp send accepted', {
+          phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
+          challenge_id: challenge.id,
+        });
       } catch (error) {
         try {
           await markOtpDeliveryFailed(phoneKey, challenge.id);

@@ -48,6 +48,8 @@ test('production auth dependencies wire the Nabda OTP sender and challenge build
 
   assert.equal(dependencies.sendOtpMessage, authRouter.sendWhatsAppOtp);
   assert.equal(dependencies.buildOtpChallenge, authRouter.createOtpChallenge);
+  assert.equal(typeof dependencies.storeOtpChallenge, 'function');
+  assert.equal(typeof dependencies.verifyOtpChallenge, 'function');
   assert.equal(typeof dependencies.verifyGoogleIdentityToken, 'function');
   assert.equal(typeof dependencies.findGoogleAuthUserByEmail, 'function');
 });
