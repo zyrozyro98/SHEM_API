@@ -52,21 +52,32 @@ test('request-otp sends an OTP through the Smart iMessage text API', async () =>
   let sentUrl;
   let sentPayload = null;
   let sentAuthorization;
+  let statusUrl;
+  let statusAuthorization;
   let savedChallenge;
 
   global.fetch = async (url, options) => {
     if (!String(url).startsWith('https://smart.example/')) {
       return originalFetch(url, options);
     }
-    sentUrl = String(url);
-    sentPayload = JSON.parse(options.body);
-    sentAuthorization = options.headers.Authorization;
-    return new Response(JSON.stringify({
-      sent: true,
-      message: 'ok',
-      id: 42,
-    }), {
-      status: 202,
+    if (options.method === 'POST') {
+      sentUrl = String(url);
+      sentPayload = JSON.parse(options.body);
+      sentAuthorization = options.headers.Authorization;
+      return new Response(JSON.stringify({
+        sent: true,
+        message: 'ok',
+        id: 42,
+      }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    statusUrl = String(url);
+    statusAuthorization = options.headers.Authorization;
+    return new Response(JSON.stringify({ id: 42, status: 'delivered' }), {
+      status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   };
@@ -99,6 +110,7 @@ test('request-otp sends an OTP through the Smart iMessage text API', async () =>
     const url = new URL(sentUrl);
     assert.equal(url.pathname, '/api/v1/messages/text');
     assert.equal(url.searchParams.get('instance_name'), 'demo-instance');
+    assert.equal(new URL(statusUrl).pathname, '/api/v1/messages/42');
     const sentOtp = sentPayload.body.match(/هو (\d{6})\./)?.[1];
     assert.ok(sentOtp);
     assert.equal(sentPayload.to, '967771234567');
@@ -107,6 +119,7 @@ test('request-otp sends an OTP through the Smart iMessage text API', async () =>
       `رمز التحقق الخاص بك من SHEM هو ${sentOtp}. صالح لمدة 5 دقائق.`,
     );
     assert.equal(sentAuthorization, 'Bearer demo-token');
+    assert.equal(statusAuthorization, 'Bearer demo-token');
     assert.equal(json.otp, undefined);
     assert.equal(savedChallenge.status, 'pending');
     assert.equal(savedChallenge.otp_hash, crypto
@@ -973,6 +986,62 @@ test('request-otp reports Smart iMessage authorization failures', async () => {
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
     assert.equal(json.error_code, 'SMART_IMESSAGE_AUTH_FAILED');
+  } finally {
+    server.close();
+    global.fetch = originalFetch;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('request-otp rejects a message the service marks as undeliverable', async () => {
+  const originalFetch = global.fetch;
+  const originalEnvironment = Object.fromEntries([
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+  ].map((key) => [key, process.env[key]]));
+  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
+  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
+  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  global.fetch = async (url, options) => {
+    if (!String(url).startsWith('https://smart.example/')) {
+      return originalFetch(url, options);
+    }
+    if (options.method === 'POST') {
+      return new Response(JSON.stringify({ sent: true, id: 43 }), {
+        status: 202,
+      });
+    }
+    return new Response(JSON.stringify({ id: 43, status: 'unsent' }), {
+      status: 200,
+    });
+  };
+
+  let invalidatedChallenge;
+  const server = await startAuthApp({
+    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    markOtpDeliveryFailed: async (phoneKey, challengeId) => {
+      invalidatedChallenge = { phoneKey, challengeId };
+    },
+  });
+  const { port } = server.address();
+
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/auth/request-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '0771234567' }),
+    });
+    const json = await response.json();
+
+    assert.equal(response.status, 502);
+    assert.equal(json.success, false);
+    assert.equal(json.error_code, 'SMART_IMESSAGE_DELIVERY_FAILED');
+    assert.match(json.error, /تعذر تسليم الرسالة/);
+    assert.equal(invalidatedChallenge.phoneKey, '967771234567');
   } finally {
     server.close();
     global.fetch = originalFetch;

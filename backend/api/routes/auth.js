@@ -12,6 +12,8 @@ const {
 const OTP_LIFETIME_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const DELIVERY_STATUS_POLL_ATTEMPTS = 8;
+const DELIVERY_STATUS_POLL_INTERVAL_MS = 1500;
 
 class WhatsAppOtpError extends Error {
   constructor(message, code, statusCode) {
@@ -79,7 +81,7 @@ const getSmartImessageConfig = () => {
   }
   endpoint.searchParams.set('instance_name', instanceName);
 
-  return { endpoint, apiToken };
+  return { apiUrl, endpoint, apiToken };
 };
 
 const getOtpHmacSecret = () => {
@@ -115,7 +117,7 @@ const createOtpChallenge = (phoneKey, otp, now = Date.now()) => {
 };
 
 const sendWhatsAppOtp = async (phone, otp) => {
-  const { endpoint, apiToken } = getSmartImessageConfig();
+  const { apiUrl, endpoint, apiToken } = getSmartImessageConfig();
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -173,7 +175,89 @@ const sendWhatsAppOtp = async (phone, otp) => {
       502,
     );
   }
-  return data;
+  if (!Number.isInteger(data.id) || data.id < 1) {
+    throw new WhatsAppOtpError(
+      'Smart iMessage returned no valid message ID',
+      'SMART_IMESSAGE_INVALID_RESPONSE',
+      502,
+    );
+  }
+
+  let deliveryStatus = '';
+  for (let attempt = 0; attempt < DELIVERY_STATUS_POLL_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, DELIVERY_STATUS_POLL_INTERVAL_MS),
+      );
+    }
+
+    const statusUrl = new URL(
+      `${apiUrl}/messages/${encodeURIComponent(data.id)}`,
+    );
+    const statusResponse = await fetch(statusUrl, {
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${apiToken}`,
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    const statusText = await statusResponse.text();
+    let statusData;
+    try {
+      statusData = statusText ? JSON.parse(statusText) : null;
+    } catch {
+      if (statusResponse.ok) {
+        throw new WhatsAppOtpError(
+          'Smart iMessage returned a non-JSON message status',
+          'SMART_IMESSAGE_INVALID_RESPONSE',
+          502,
+        );
+      }
+    }
+
+    if (!statusResponse.ok) {
+      const code = statusResponse.status === 401 ||
+          statusResponse.status === 403
+        ? 'SMART_IMESSAGE_AUTH_FAILED'
+        : statusResponse.status === 404
+          ? 'SMART_IMESSAGE_MESSAGE_NOT_FOUND'
+          : `SMART_IMESSAGE_STATUS_HTTP_${statusResponse.status}`;
+      throw new WhatsAppOtpError(
+        `Smart iMessage message status request failed with status ${statusResponse.status}`,
+        code,
+        502,
+      );
+    }
+    if (
+      !statusData ||
+      typeof statusData !== 'object' ||
+      typeof statusData.status !== 'string'
+    ) {
+      throw new WhatsAppOtpError(
+        'Smart iMessage returned an invalid message status',
+        'SMART_IMESSAGE_INVALID_RESPONSE',
+        502,
+      );
+    }
+
+    deliveryStatus = statusData.status.toLowerCase();
+    if (deliveryStatus === 'delivered' || deliveryStatus === 'read') {
+      return { ...data, deliveryStatus };
+    }
+    if (['unsent', 'invalid', 'expired'].includes(deliveryStatus)) {
+      throw new WhatsAppOtpError(
+        `Smart iMessage could not deliver message ${data.id} (status: ${deliveryStatus})`,
+        'SMART_IMESSAGE_DELIVERY_FAILED',
+        502,
+      );
+    }
+  }
+
+  throw new WhatsAppOtpError(
+    `Smart iMessage has not confirmed delivery for message ${data.id} (status: ${deliveryStatus || 'unknown'})`,
+    'SMART_IMESSAGE_DELIVERY_PENDING',
+    504,
+  );
 };
 
 function createFirebaseDependencies() {
@@ -548,13 +632,15 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       try {
         await sendOtpMessage(phone, otp);
       } catch (error) {
-        try {
-          await markOtpDeliveryFailed(phoneKey, challenge.id);
-        } catch (cleanupError) {
-          console.error(
-            'Failed to invalidate undelivered WhatsApp OTP:',
-            cleanupError.message,
-          );
+        if (error.code !== 'SMART_IMESSAGE_DELIVERY_PENDING') {
+          try {
+            await markOtpDeliveryFailed(phoneKey, challenge.id);
+          } catch (cleanupError) {
+            console.error(
+              'Failed to invalidate undelivered WhatsApp OTP:',
+              cleanupError.message,
+            );
+          }
         }
         throw error;
       }
@@ -592,6 +678,10 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
             ? 'بيانات اتصال خدمة واتساب غير صالحة. يرجى التواصل مع الدعم.'
             : code === 'SMART_IMESSAGE_INSTANCE_NOT_FOUND'
               ? 'اسم جلسة واتساب غير صحيح أو غير نشط. تحقق من SMART_IMESSAGE_INSTANCE_NAME.'
+              : code === 'SMART_IMESSAGE_DELIVERY_FAILED'
+                ? 'تعذر تسليم الرسالة عبر واتساب. تحقق من اتصال الجلسة وصحة رقم المستلم.'
+                : code === 'SMART_IMESSAGE_DELIVERY_PENDING'
+                  ? 'تم قبول الرسالة لكن لم يؤكد المزود وصولها بعد. تحقق من سجل الرسائل قبل طلب رمز جديد.'
               : code === 'SMART_IMESSAGE_RATE_LIMITED' ||
                   code === 'OTP_RATE_LIMITED'
                 ? 'تم طلب رمز تحقق مؤخرًا. انتظر قليلًا ثم حاول مرة أخرى.'

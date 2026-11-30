@@ -90,10 +90,12 @@ are sent through Smart iMessage. Keep its URL, instance name, bearer token, and
 the OTP HMAC secret only in the backend environment; never put them in Flutter
 build arguments or app code. The backend generates a six-digit code, stores
 only its HMAC in Firebase for five minutes, and sends it with
-`POST /api/v1/messages/text?instance_name=...` using the bearer token. Submitted
-codes are checked once on the backend, with a five-attempt limit and a
-one-minute resend cooldown; the messaging API does not provide an OTP verify
-endpoint.
+`POST /api/v1/messages/text?instance_name=...` using the bearer token. It then
+checks `GET /api/v1/messages/{id}` and reports success only after the provider
+confirms delivery (`delivered` or `read`), rather than treating a queued message
+as delivered. Submitted codes are checked once on the backend, with a
+five-attempt limit and a one-minute resend cooldown; the messaging API does not
+provide an OTP verify endpoint.
 
 After deployment, use the HTTPS service URL on every device:
 
