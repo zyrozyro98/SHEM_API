@@ -14,6 +14,14 @@ async function startAuthApp(dependencies = {}) {
     verifyIdToken: async () => ({ uid: 'test-user' }),
     resolveProfile: async () => ({ profileId: '', profile: null }),
     syncAuthIndex: async () => {},
+    storeOtpChallenge: async () => {},
+    markOtpDeliveryFailed: async () => {},
+    verifyOtpChallenge: async (_phoneKey, otp) => ({
+      verified: otp === '123456',
+      code: 'OTP_INVALID',
+    }),
+    sendOtpMessage: async () => {},
+    buildOtpChallenge: (phoneKey) => ({ id: `${phoneKey}-test-challenge` }),
     syncVerifiedEmail: async () => {},
     updateGoogleLink: async () => {},
     findProfileByGoogleIdentity: async () => null,
@@ -32,39 +40,49 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
 }
 
-test('request-otp sends a WhatsApp code through the Wawp OTP API', async () => {
+test('request-otp sends an OTP through the Smart iMessage text API', async () => {
   const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
+  const originalEnvironment = Object.fromEntries([
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+    'OTP_HMAC_SECRET',
+  ].map((key) => [key, process.env[key]]));
 
-  let sentUrl = null;
+  let sentUrl;
   let sentPayload = null;
+  let sentAuthorization;
+  let savedChallenge;
 
   global.fetch = async (url, options) => {
-    const requestUrl = String(url);
-    if (!requestUrl.includes('api.wawp.net')) {
+    if (!String(url).startsWith('https://smart.example/')) {
       return originalFetch(url, options);
     }
-
-    sentUrl = requestUrl;
+    sentUrl = String(url);
     sentPayload = JSON.parse(options.body);
-    assert.equal(options.headers.Authorization, undefined);
+    sentAuthorization = options.headers.Authorization;
     return new Response(JSON.stringify({
-      code: 'success',
-      message: 'Verification code sent successfully',
-      expires_in: 300,
+      sent: true,
+      message: 'ok',
+      id: 42,
     }), {
-      status: 200,
+      status: 202,
       headers: { 'Content-Type': 'application/json' },
     });
   };
 
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
+  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
+  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
+  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  process.env.OTP_HMAC_SECRET = 'test-secret-with-more-than-thirty-two-characters';
 
-  const server = await startAuthApp();
+  const server = await startAuthApp({
+    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    buildOtpChallenge: authRouter.createOtpChallenge,
+    storeOtpChallenge: async (_phoneKey, challenge) => {
+      savedChallenge = challenge;
+    },
+  });
   const { port } = server.address();
 
   try {
@@ -78,47 +96,40 @@ test('request-otp sends a WhatsApp code through the Wawp OTP API', async () => {
     assert.equal(response.status, 200);
     assert.equal(json.success, true);
     assert.match(json.message, /تم إرسال/i);
+    const url = new URL(sentUrl);
+    assert.equal(url.pathname, '/api/v1/messages/text');
+    assert.equal(url.searchParams.get('instance_name'), 'demo-instance');
+    const sentOtp = sentPayload.body.match(/هو (\d{6})\./)?.[1];
+    assert.ok(sentOtp);
+    assert.equal(sentPayload.to, '967771234567');
     assert.equal(
-      sentUrl,
-      'https://api.wawp.net/v2/auth/otp/send',
+      sentPayload.body,
+      `رمز التحقق الخاص بك من SHEM هو ${sentOtp}. صالح لمدة 5 دقائق.`,
     );
-    assert.equal(sentPayload.instance_id, 'demo-instance');
-    assert.equal(sentPayload.access_token, 'demo-token');
-    assert.equal(sentPayload.chatId, '967771234567');
-    assert.equal(sentPayload.lang, 'ar');
-    assert.equal(
-      sentPayload.message,
-      'رمز التحقق الخاص بك من SHEM هو {{otp}}. صالح لمدة 5 دقائق.',
-    );
+    assert.equal(sentAuthorization, 'Bearer demo-token');
+    assert.equal(json.otp, undefined);
+    assert.equal(savedChallenge.status, 'pending');
+    assert.equal(savedChallenge.otp_hash, crypto
+      .createHmac('sha256', process.env.OTP_HMAC_SECRET)
+      .update(`967771234567:${savedChallenge.salt}:${sentOtp}`)
+      .digest('hex'));
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
 test('request-otp accepts a full international Yemeni phone number', async () => {
-  const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-
-  let sentPayload = null;
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
-  global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
-      return originalFetch(url, options);
-    }
-
-    sentPayload = JSON.parse(options.body);
-    return new Response(JSON.stringify({ code: 'success' }), { status: 200 });
-  };
-
-  const server = await startAuthApp();
+  let sentPhone;
+  const server = await startAuthApp({
+    sendOtpMessage: async (phone) => {
+      sentPhone = phone;
+    },
+  });
   const { port } = server.address();
 
   try {
@@ -132,17 +143,13 @@ test('request-otp accepts a full international Yemeni phone number', async () =>
     assert.equal(response.status, 200);
     assert.equal(json.success, true);
     assert.equal(json.phone, '+967771831482');
-    assert.equal(sentPayload.chatId, '967771831482');
+    assert.equal(sentPhone, '+967771831482');
   } finally {
     server.close();
-    global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
   }
 });
 
-test('signup OTP requests reject an existing profile before contacting Wawp', async () => {
+test('signup OTP requests reject an existing profile before contacting the service', async () => {
   let requestedProfileKey;
   const server = await startAuthApp({
     readProfile: async (profileKey) => {
@@ -173,38 +180,18 @@ test('signup OTP requests reject an existing profile before contacting Wawp', as
   }
 });
 
-test('verify-otp verifies the code with Wawp for the normalized phone number', async () => {
-  const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
-
-  let sentUrl = null;
-  let sentPayload = null;
-  global.fetch = async (url, options) => {
-    const requestUrl = String(url);
-    if (!requestUrl.includes('api.wawp.net')) {
-      return originalFetch(url, options);
-    }
-
-    sentUrl = requestUrl;
-    sentPayload = JSON.parse(options.body);
-    return new Response(JSON.stringify({ code: 'success' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  };
-
+test('verify-otp checks the locally stored code for the normalized phone', async () => {
   let tokenRequest;
+  let verifiedChallenge;
   const server = await startAuthApp({
     readProfile: async () => ({
       id: 'stale-profile-id',
       role: 'customer',
     }),
+    verifyOtpChallenge: async (phoneKey, code) => {
+      verifiedChallenge = { phoneKey, code };
+      return { verified: true };
+    },
     createCustomToken: async (uid, claims) => {
       tokenRequest = { uid, claims };
       return 'otp-custom-token';
@@ -224,6 +211,10 @@ test('verify-otp verifies the code with Wawp for the normalized phone number', a
     assert.equal(json.success, true);
     assert.equal(json.phone, '+967771234567');
     assert.equal(json.custom_token, 'otp-custom-token');
+    assert.deepEqual(verifiedChallenge, {
+      phoneKey: '967771234567',
+      code: '123456',
+    });
     assert.deepEqual(tokenRequest, {
       uid: '967771234567',
       claims: {
@@ -232,38 +223,12 @@ test('verify-otp verifies the code with Wawp for the normalized phone number', a
         otp_verified: true,
       },
     });
-    assert.equal(sentUrl, 'https://api.wawp.net/v2/auth/otp/verify');
-    assert.equal(sentPayload.instance_id, 'demo-instance');
-    assert.equal(sentPayload.access_token, 'demo-token');
-    assert.equal(sentPayload.chatId, '967771234567');
-    assert.equal(sentPayload.code, '123456');
   } finally {
     server.close();
-    global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
   }
 });
 
 test('signup OTP creates a new Firebase UID independent of the phone number', async () => {
-  const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
-  global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
-      return originalFetch(url, options);
-    }
-    return new Response(JSON.stringify({ code: 'success' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  };
-
   let tokenRequest;
   const server = await startAuthApp({
     createCustomToken: async (uid, claims) => {
@@ -294,31 +259,10 @@ test('signup OTP creates a new Firebase UID independent of the phone number', as
     assert.equal(tokenRequest.claims.otp_signup, true);
   } finally {
     server.close();
-    global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
   }
 });
 
 test('Google signup keeps its Firebase UID through phone verification', async () => {
-  const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
-  global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
-      return originalFetch(url, options);
-    }
-    return new Response(JSON.stringify({ code: 'success' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  };
-
   const googleUid = 'verified-google-uid';
   let tokenRequest;
   const server = await startAuthApp({
@@ -361,10 +305,6 @@ test('Google signup keeps its Firebase UID through phone verification', async ()
     assert.equal(tokenRequest.claims.otp_signup, true);
   } finally {
     server.close();
-    global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
   }
 });
 
@@ -409,23 +349,6 @@ test('Google signup refuses an email already used by another profile', async () 
 });
 
 test('phone-change OTP stores a short-lived proof bound to the signed-in profile', async () => {
-  const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
-  global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
-      return originalFetch(url, options);
-    }
-    return new Response(JSON.stringify({ code: 'success' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  };
-
   let savedProof;
   const server = await startAuthApp({
     verifyIdToken: async (token) => {
@@ -472,10 +395,6 @@ test('phone-change OTP stores a short-lived proof bound to the signed-in profile
     assert.ok(savedProof.proof.expires_at_ms > Date.now());
   } finally {
     server.close();
-    global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
   }
 });
 
@@ -987,27 +906,17 @@ test('session sync rejects an auth-index mapping without a verified profile link
   }
 });
 
-test('verify-otp rejects a code that Wawp reports as invalid', async () => {
+test('verify-otp rejects a locally invalid code', async () => {
   const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
   global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
+    if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-
-    return new Response(JSON.stringify({ code: 'invalid_otp' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    throw new Error('OTP verification must not call the messaging API');
   };
-
-  const server = await startAuthApp();
+  const server = await startAuthApp({
+    verifyOtpChallenge: async () => ({ verified: false, code: 'OTP_INVALID' }),
+  });
   const { port } = server.address();
 
   try {
@@ -1020,38 +929,37 @@ test('verify-otp rejects a code that Wawp reports as invalid', async () => {
 
     assert.equal(response.status, 400);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'WAWP_OTP_INVALID');
+    assert.equal(json.error_code, 'OTP_INVALID');
     assert.match(json.error, /غير صحيح/);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
   }
 });
 
-test('request-otp reports Wawp delivery failures', async () => {
+test('request-otp reports Smart iMessage authorization failures', async () => {
   const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
+  const originalEnvironment = Object.fromEntries([
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+  ].map((key) => [key, process.env[key]]));
+  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
+  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
+  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
   global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
+    if (!String(url).startsWith('https://smart.example/')) {
       return originalFetch(url, options);
     }
-
-    return new Response(JSON.stringify({ success: false, error: 'Unauthorized' }), {
+    return new Response(JSON.stringify({ message: 'Unauthorized' }), {
       status: 401,
       headers: { 'Content-Type': 'application/json' },
     });
   };
 
-  const server = await startAuthApp();
+  const server = await startAuthApp({
+    sendOtpMessage: authRouter.sendWhatsAppOtp,
+  });
   const { port } = server.address();
 
   try {
@@ -1064,40 +972,40 @@ test('request-otp reports Wawp delivery failures', async () => {
     const json = await response.json();
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'WAWP_AUTH_FAILED');
+    assert.equal(json.error_code, 'SMART_IMESSAGE_AUTH_FAILED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
-test('request-otp explains when Wawp cannot find the configured session', async () => {
+test('request-otp reports when the configured WhatsApp instance is missing', async () => {
   const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'missing-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
+  const originalEnvironment = Object.fromEntries([
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+  ].map((key) => [key, process.env[key]]));
+  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
+  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'missing-instance';
+  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
   global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
+    if (!String(url).startsWith('https://smart.example/')) {
       return originalFetch(url, options);
     }
-
-    return new Response(JSON.stringify({
-      code: 'invalid_session',
-      message: 'Session not found',
-    }), {
+    return new Response(JSON.stringify({ message: 'Instance not found' }), {
       status: 404,
       headers: { 'Content-Type': 'application/json' },
     });
   };
 
-  const server = await startAuthApp();
+  const server = await startAuthApp({
+    sendOtpMessage: authRouter.sendWhatsAppOtp,
+  });
   const { port } = server.address();
 
   try {
@@ -1110,32 +1018,36 @@ test('request-otp explains when Wawp cannot find the configured session', async 
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'WAWP_SESSION_NOT_FOUND');
-    assert.match(json.error, /WAWP_INSTANCE_ID/);
+    assert.equal(json.error_code, 'SMART_IMESSAGE_INSTANCE_NOT_FOUND');
+    assert.match(json.error, /SMART_IMESSAGE_INSTANCE_NAME/);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
-test('request-otp reports missing Wawp credentials without sending a request', async () => {
+test('request-otp reports missing Smart iMessage credentials without sending', async () => {
   const originalFetch = global.fetch;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-
-  delete process.env.WAWP_INSTANCE_ID;
-  delete process.env.WAWP_ACCESS_TOKEN;
+  const originalEnvironment = Object.fromEntries([
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+  ].map((key) => [key, process.env[key]]));
+  for (const key of Object.keys(originalEnvironment)) delete process.env[key];
   global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
+    if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('Wawp fetch should not be called without credentials');
+    throw new Error('Fetch must not be called without Smart iMessage config');
   };
 
-  const server = await startAuthApp();
+  const server = await startAuthApp({
+    sendOtpMessage: authRouter.sendWhatsAppOtp,
+  });
   const { port } = server.address();
 
   try {
@@ -1148,33 +1060,37 @@ test('request-otp reports missing Wawp credentials without sending a request', a
 
     assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'WAWP_NOT_CONFIGURED');
+    assert.equal(json.error_code, 'SMART_IMESSAGE_NOT_CONFIGURED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
-test('request-otp rejects a non-JSON successful Wawp response', async () => {
+test('request-otp rejects a non-JSON successful Smart iMessage response', async () => {
   const originalFetch = global.fetch;
-  const originalApiUrl = process.env.WAWP_API_URL;
-  const originalInstanceId = process.env.WAWP_INSTANCE_ID;
-  const originalToken = process.env.WAWP_ACCESS_TOKEN;
-
-  process.env.WAWP_API_URL = 'https://api.wawp.net';
-  process.env.WAWP_INSTANCE_ID = 'demo-instance';
-  process.env.WAWP_ACCESS_TOKEN = 'demo-token';
+  const originalEnvironment = Object.fromEntries([
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+  ].map((key) => [key, process.env[key]]));
+  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
+  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
+  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
   global.fetch = async (url, options) => {
-    if (!String(url).includes('api.wawp.net')) {
+    if (!String(url).startsWith('https://smart.example/')) {
       return originalFetch(url, options);
     }
-
-    return new Response('message sent', { status: 200 });
+    return new Response('message sent', { status: 202 });
   };
 
-  const server = await startAuthApp();
+  const server = await startAuthApp({
+    sendOtpMessage: authRouter.sendWhatsAppOtp,
+  });
   const { port } = server.address();
 
   try {
@@ -1187,12 +1103,13 @@ test('request-otp rejects a non-JSON successful Wawp response', async () => {
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'WAWP_INVALID_RESPONSE');
+    assert.equal(json.error_code, 'SMART_IMESSAGE_INVALID_RESPONSE');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiUrl === undefined) delete process.env.WAWP_API_URL; else process.env.WAWP_API_URL = originalApiUrl;
-    if (originalInstanceId === undefined) delete process.env.WAWP_INSTANCE_ID; else process.env.WAWP_INSTANCE_ID = originalInstanceId;
-    if (originalToken === undefined) delete process.env.WAWP_ACCESS_TOKEN; else process.env.WAWP_ACCESS_TOKEN = originalToken;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });

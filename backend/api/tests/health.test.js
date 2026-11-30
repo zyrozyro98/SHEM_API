@@ -17,8 +17,10 @@ test('readiness reports missing and invalid production configuration', async () 
     'FIREBASE_SERVICE_ACCOUNT_JSON',
     'GITHUB_TOKEN',
     'GITHUB_REPOSITORY',
-    'WAWP_INSTANCE_ID',
-    'WAWP_ACCESS_TOKEN',
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+    'OTP_HMAC_SECRET',
   ].map((key) => [key, process.env[key]]));
   for (const key of Object.keys(originalEnvironment)) delete process.env[key];
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '{invalid';
@@ -35,8 +37,10 @@ test('readiness reports missing and invalid production configuration', async () 
       'FIREBASE_DATABASE_URL',
       'GITHUB_TOKEN',
       'GITHUB_REPOSITORY',
-      'WAWP_INSTANCE_ID',
-      'WAWP_ACCESS_TOKEN',
+      'SMART_IMESSAGE_API_URL',
+      'SMART_IMESSAGE_INSTANCE_NAME',
+      'SMART_IMESSAGE_API_TOKEN',
+      'OTP_HMAC_SECRET',
       'FIREBASE_SERVICE_ACCOUNT_JSON',
     ]);
   } finally {
@@ -59,8 +63,10 @@ test('readiness succeeds when required configuration is present', () => {
         '{"project_id":"test","client_email":"test@test.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\\nkey\\n-----END PRIVATE KEY-----"}',
       GITHUB_TOKEN: 'configured',
       GITHUB_REPOSITORY: 'owner/repo',
-      WAWP_INSTANCE_ID: 'configured',
-      WAWP_ACCESS_TOKEN: 'configured',
+      SMART_IMESSAGE_API_URL: 'https://smart.example/api/v1',
+      SMART_IMESSAGE_INSTANCE_NAME: 'configured',
+      SMART_IMESSAGE_API_TOKEN: 'configured',
+      OTP_HMAC_SECRET: 'a-private-secret-with-at-least-32-chars',
     }),
     [],
   );

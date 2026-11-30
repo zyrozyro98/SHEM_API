@@ -68,8 +68,10 @@ API using the repository root `render.yaml`, then set these secret environment
 variables in the hosting service:
 
 - `GITHUB_TOKEN`: fine-grained token with `Contents: Read and write` for `zyrozyro98/SHEM_API`.
-- `WAWP_INSTANCE_ID` and `WAWP_ACCESS_TOKEN`: the instance credentials from Wawp.
-- `WAWP_API_URL`: `https://api.wawp.net` (optional; this is the default).
+- `SMART_IMESSAGE_API_URL`: the Smart iMessage API base URL, including `/api/v1`.
+- `SMART_IMESSAGE_INSTANCE_NAME`: the WhatsApp instance name from the service.
+- `SMART_IMESSAGE_API_TOKEN`: the bearer token generated in the service dashboard.
+- `OTP_HMAC_SECRET`: a private random secret of at least 32 characters, used to hash short-lived OTPs in Firebase. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
 - `FIREBASE_SERVICE_ACCOUNT_JSON`: the Firebase Admin service-account JSON, stored as a secret environment variable.
 - `FIREBASE_DATABASE_URL`: the Firebase Realtime Database URL.
 
@@ -84,14 +86,14 @@ fields needed by clients to display the configured notice. It does not expose
 internal metadata or allow writes.
 
 Phone verification codes for signup, phone-number changes, and password resets
-are sent through Wawp. Keep its credentials only in the backend environment;
-never put them in Flutter build arguments or app code.
-The backend requests OTPs with `POST /v2/auth/otp/send` and validates submitted
-codes with `POST /v2/auth/otp/verify`. Both calls pass the credentials and
-international phone number in the JSON body; Wawp generates and verifies the
-OTP. The send request uses Arabic (`lang: ar`) and a custom message containing
-Wawp's `{{otp}}` placeholder. Make sure `WAWP_INSTANCE_ID` and
-`WAWP_ACCESS_TOKEN` are valid credentials from the same Wawp account.
+are sent through Smart iMessage. Keep its URL, instance name, bearer token, and
+the OTP HMAC secret only in the backend environment; never put them in Flutter
+build arguments or app code. The backend generates a six-digit code, stores
+only its HMAC in Firebase for five minutes, and sends it with
+`POST /api/v1/messages/text?instance_name=...` using the bearer token. Submitted
+codes are checked once on the backend, with a five-attempt limit and a
+one-minute resend cooldown; the messaging API does not provide an OTP verify
+endpoint.
 
 After deployment, use the HTTPS service URL on every device:
 
@@ -120,7 +122,9 @@ the API update so the app can establish a Firebase-authenticated session.
 Render uses `/health/ready` to avoid treating an API with missing production
 credentials as ready. Configure the `FIREBASE_SERVICE_ACCOUNT_JSON`,
 `FIREBASE_DATABASE_URL`, `GITHUB_TOKEN`, `GITHUB_REPOSITORY`,
-`WAWP_INSTANCE_ID`, and `WAWP_ACCESS_TOKEN` variables in Render before release.
+`SMART_IMESSAGE_API_URL`, `SMART_IMESSAGE_INSTANCE_NAME`,
+`SMART_IMESSAGE_API_TOKEN`, and `OTP_HMAC_SECRET` variables in Render before
+release.
 The local upload bypass is disabled when `NODE_ENV=production`.
 
 The Flutter Firebase database client now sends Realtime Database operations

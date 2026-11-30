@@ -9,10 +9,14 @@ const {
   passwordMatches,
 } = require('../services/auth_utils');
 
-class WawpError extends Error {
+const OTP_LIFETIME_MS = 5 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+class WhatsAppOtpError extends Error {
   constructor(message, code, statusCode) {
     super(message);
-    this.name = 'WawpError';
+    this.name = 'WhatsAppOtpError';
     this.code = code;
     this.statusCode = statusCode;
   }
@@ -40,37 +44,89 @@ const normalizePhone = (value = '') => {
   return `+967${withoutCountry}`;
 };
 
-const getWawpConfig = () => {
-  const apiUrl = (process.env.WAWP_API_URL || 'https://api.wawp.net')
+const getSmartImessageConfig = () => {
+  const apiUrl = String(process.env.SMART_IMESSAGE_API_URL ?? '')
+    .trim()
     .replace(/\/+$/, '');
-  const instanceId = process.env.WAWP_INSTANCE_ID;
-  const accessToken = process.env.WAWP_ACCESS_TOKEN;
+  const instanceName = String(
+    process.env.SMART_IMESSAGE_INSTANCE_NAME ?? '',
+  ).trim();
+  const apiToken = String(process.env.SMART_IMESSAGE_API_TOKEN ?? '').trim();
 
-  if (!instanceId || !accessToken) {
-    throw new WawpError(
-      'Wawp credentials are not configured',
-      'WAWP_NOT_CONFIGURED',
+  if (!apiUrl || !instanceName || !apiToken) {
+    throw new WhatsAppOtpError(
+      'Smart iMessage credentials are not configured',
+      'SMART_IMESSAGE_NOT_CONFIGURED',
       503,
     );
   }
+  let endpoint;
+  try {
+    endpoint = new URL(`${apiUrl}/messages/text`);
+  } catch {
+    throw new WhatsAppOtpError(
+      'Smart iMessage API URL is invalid',
+      'SMART_IMESSAGE_INVALID_CONFIGURATION',
+      503,
+    );
+  }
+  if (!['http:', 'https:'].includes(endpoint.protocol)) {
+    throw new WhatsAppOtpError(
+      'Smart iMessage API URL must use HTTP or HTTPS',
+      'SMART_IMESSAGE_INVALID_CONFIGURATION',
+      503,
+    );
+  }
+  endpoint.searchParams.set('instance_name', instanceName);
 
-  return { apiUrl, instanceId, accessToken };
+  return { endpoint, apiToken };
 };
 
-const callWawp = async (path, payload) => {
-  const { apiUrl, instanceId, accessToken } = getWawpConfig();
-  const endpoint = new URL(`${apiUrl}${path}`);
+const getOtpHmacSecret = () => {
+  const otpHmacSecret = String(process.env.OTP_HMAC_SECRET ?? '');
+  if (otpHmacSecret.length < 32) {
+    throw new WhatsAppOtpError(
+      'OTP_HMAC_SECRET must contain at least 32 characters',
+      'OTP_HASH_NOT_CONFIGURED',
+      503,
+    );
+  }
+  return otpHmacSecret;
+};
+
+const hashOtp = (phoneKey, salt, otp, secret) => crypto
+  .createHmac('sha256', secret)
+  .update(`${phoneKey}:${salt}:${otp}`)
+  .digest('hex');
+
+const createOtpChallenge = (phoneKey, otp, now = Date.now()) => {
+  const otpHmacSecret = getOtpHmacSecret();
+  const salt = crypto.randomBytes(16).toString('hex');
+  return {
+    id: crypto.randomBytes(16).toString('hex'),
+    status: 'pending',
+    salt,
+    otp_hash: hashOtp(phoneKey, salt, otp, otpHmacSecret),
+    attempts: 0,
+    created_at_ms: now,
+    expires_at_ms: now + OTP_LIFETIME_MS,
+    cooldown_until_ms: now + OTP_RESEND_COOLDOWN_MS,
+  };
+};
+
+const sendWhatsAppOtp = async (phone, otp) => {
+  const { endpoint, apiToken } = getSmartImessageConfig();
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      Authorization: `Bearer ${apiToken}`,
     },
     signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
-      instance_id: instanceId,
-      access_token: accessToken,
-      ...payload,
+      to: phone.replace(/^\+/, ''),
+      body: `رمز التحقق الخاص بك من SHEM هو ${otp}. صالح لمدة 5 دقائق.`,
     }),
   });
 
@@ -80,80 +136,158 @@ const callWawp = async (path, payload) => {
     data = responseText ? JSON.parse(responseText) : null;
   } catch {
     if (response.ok) {
-      throw new WawpError(
-        'Wawp returned a non-JSON success response',
-        'WAWP_INVALID_RESPONSE',
+      throw new WhatsAppOtpError(
+        'Smart iMessage returned a non-JSON success response',
+        'SMART_IMESSAGE_INVALID_RESPONSE',
         502,
       );
     }
   }
 
   if (!response.ok) {
-    const providerCode = String(data?.code ?? data?.error_code ?? '')
-      .toLowerCase();
-    const code = response.status === 401
-      ? 'WAWP_AUTH_FAILED'
+    const code = response.status === 401 || response.status === 403
+      ? 'SMART_IMESSAGE_AUTH_FAILED'
       : response.status === 429
-        ? 'WAWP_RATE_LIMITED'
-        : response.status === 400
-          ? 'WAWP_OTP_INVALID'
-      : response.status === 404 &&
-          ['invalid_session', 'session_not_found'].includes(providerCode)
-        ? 'WAWP_SESSION_NOT_FOUND'
-        : `WAWP_HTTP_${response.status}`;
-    throw new WawpError(
-      `Wawp request failed with status ${response.status}`,
+        ? 'SMART_IMESSAGE_RATE_LIMITED'
+        : response.status === 404
+          ? 'SMART_IMESSAGE_INSTANCE_NOT_FOUND'
+          : `SMART_IMESSAGE_HTTP_${response.status}`;
+    throw new WhatsAppOtpError(
+      `Smart iMessage request failed with status ${response.status}`,
       code,
-      code === 'WAWP_RATE_LIMITED' ? 429
-        : code === 'WAWP_OTP_INVALID' ? 400 : 502,
+      code === 'SMART_IMESSAGE_RATE_LIMITED' ? 429 : 502,
     );
   }
 
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    throw new WawpError(
-      'Wawp returned an invalid response',
-      'WAWP_INVALID_RESPONSE',
+    throw new WhatsAppOtpError(
+      'Smart iMessage returned an invalid response',
+      'SMART_IMESSAGE_INVALID_RESPONSE',
       502,
     );
   }
-
-  const providerCode = String(data.code ?? '').toLowerCase();
-  if (
-    providerCode !== 'success' ||
-    data.error ||
-    data.success === false ||
-    ['error', 'failed', 'failure'].includes(
-      String(data.status ?? '').toLowerCase(),
-    )
-  ) {
-    const isInvalidOtp = [
-      'invalid_otp',
-      'invalid_code',
-      'otp_expired',
-      'expired_otp',
-    ].includes(providerCode);
-    throw new WawpError(
-      `Wawp rejected the request: ${providerCode || 'unknown'}`,
-      isInvalidOtp ? 'WAWP_OTP_INVALID' : 'WAWP_REQUEST_REJECTED',
-      isInvalidOtp ? 400 : 502,
+  if (data.sent !== true) {
+    throw new WhatsAppOtpError(
+      'Smart iMessage did not confirm that the message was queued',
+      'SMART_IMESSAGE_SEND_REJECTED',
+      502,
     );
   }
-
   return data;
 };
 
-const sendWhatsAppOtp = (phone) => callWawp('/v2/auth/otp/send', {
-  chatId: phone.replace(/^\+/, ''),
-  lang: 'ar',
-  message: 'رمز التحقق الخاص بك من SHEM هو {{otp}}. صالح لمدة 5 دقائق.',
-});
-
-const verifyWhatsAppOtp = (phone, code) => callWawp('/v2/auth/otp/verify', {
-  chatId: phone.replace(/^\+/, ''),
-  code,
-});
-
 function createFirebaseDependencies() {
+  const otpChallengeReference = (phoneKey) =>
+    getFirebaseDatabase().ref(`auth_otp_challenges/${phoneKey}`);
+  const storeOtpChallenge = async (phoneKey, challenge) => {
+    const result = await otpChallengeReference(phoneKey).transaction(
+      (current) => {
+        if (
+          current &&
+          Number(current.cooldown_until_ms) > challenge.created_at_ms
+        ) {
+          return;
+        }
+        return challenge;
+      },
+      undefined,
+      false,
+    );
+    if (!result.committed) {
+      throw new WhatsAppOtpError(
+        'An OTP was requested too recently',
+        'OTP_RATE_LIMITED',
+        429,
+      );
+    }
+  };
+  const markOtpDeliveryFailed = async (phoneKey, challengeId) => {
+    await otpChallengeReference(phoneKey).transaction(
+      (current) => {
+        if (!current || current.id !== challengeId) return;
+        return {
+          ...current,
+          status: 'delivery_failed',
+          salt: null,
+          otp_hash: null,
+        };
+      },
+      undefined,
+      false,
+    );
+  };
+  const verifyOtpChallenge = async (phoneKey, otp) => {
+    const now = Date.now();
+    const otpHmacSecret = getOtpHmacSecret();
+    let resultCode;
+    const result = await otpChallengeReference(phoneKey).transaction(
+      (current) => {
+        if (!current) {
+          resultCode = 'OTP_NOT_REQUESTED';
+          return;
+        }
+        if (current.status !== 'pending') {
+          resultCode = current.status === 'expired'
+            ? 'OTP_EXPIRED'
+            : current.status === 'locked'
+              ? 'OTP_ATTEMPTS_EXHAUSTED'
+              : 'OTP_INVALID';
+          return;
+        }
+        if (Number(current.expires_at_ms) <= now) {
+          resultCode = 'OTP_EXPIRED';
+          return {
+            ...current,
+            status: 'expired',
+            salt: null,
+            otp_hash: null,
+          };
+        }
+
+        const submittedHash = hashOtp(
+          phoneKey,
+          String(current.salt ?? ''),
+          otp,
+          otpHmacSecret,
+        );
+        const expectedHash = Buffer.from(
+          String(current.otp_hash ?? ''),
+          'hex',
+        );
+        const actualHash = Buffer.from(submittedHash, 'hex');
+        if (
+          expectedHash.length === actualHash.length &&
+          crypto.timingSafeEqual(expectedHash, actualHash)
+        ) {
+          resultCode = 'verified';
+          return {
+            ...current,
+            status: 'verified',
+            salt: null,
+            otp_hash: null,
+            verified_at_ms: now,
+          };
+        }
+
+        const attempts = Number(current.attempts ?? 0) + 1;
+        const locked = attempts >= OTP_MAX_ATTEMPTS;
+        resultCode = locked ? 'OTP_ATTEMPTS_EXHAUSTED' : 'OTP_INVALID';
+        return {
+          ...current,
+          status: locked ? 'locked' : 'pending',
+          attempts,
+          ...(locked ? { salt: null, otp_hash: null } : {}),
+        };
+      },
+      undefined,
+      false,
+    );
+    if (result.committed && resultCode === 'verified') {
+      return { verified: true };
+    }
+    return { verified: false, code: resultCode || 'OTP_INVALID' };
+  };
+
   const readProfile = async (profileId) => {
     const snapshot = await getFirebaseDatabase()
       .ref(`profiles/${profileId}`).once('value');
@@ -288,6 +422,9 @@ function createFirebaseDependencies() {
         .update({ password_hash: passwordHash }),
     updateAuthPassword: (uid, password) =>
       getFirebaseAuth().updateUser(uid, { password }),
+    storeOtpChallenge,
+    markOtpDeliveryFailed,
+    verifyOtpChallenge,
   };
 }
 
@@ -301,6 +438,16 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     findProfileByVerifiedEmail = async () => null,
     findProfileByGoogleIdentity = async () => null,
     syncAuthIndex,
+    storeOtpChallenge = async () => {},
+    markOtpDeliveryFailed = async () => {},
+    verifyOtpChallenge = async (_phoneKey, otp) => ({
+      verified: otp === '123456',
+      code: 'OTP_INVALID',
+    }),
+    sendOtpMessage = async () => {},
+    buildOtpChallenge = (phoneKey) => ({
+      id: `${phoneKey}-test-challenge`,
+    }),
     storePhoneChangeVerification = async () => {},
     syncVerifiedEmail = async () => {},
     updateGoogleLink = async () => {},
@@ -395,15 +542,30 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         }
       }
 
-      await sendWhatsAppOtp(phone);
+      const otp = String(crypto.randomInt(100000, 1000000));
+      const challenge = buildOtpChallenge(phoneKey, otp);
+      await storeOtpChallenge(phoneKey, challenge);
+      try {
+        await sendOtpMessage(phone, otp);
+      } catch (error) {
+        try {
+          await markOtpDeliveryFailed(phoneKey, challenge.id);
+        } catch (cleanupError) {
+          console.error(
+            'Failed to invalidate undelivered WhatsApp OTP:',
+            cleanupError.message,
+          );
+        }
+        throw error;
+      }
       return res.json({
         success: true,
         message: 'تم إرسال رمز التحقق عبر واتساب.',
         phone,
       });
     } catch (error) {
-      const isWawpError = error instanceof WawpError;
-      const code = isWawpError
+      const isOtpError = error instanceof WhatsAppOtpError;
+      const code = isOtpError
         ? error.code
         : error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? error.code
@@ -414,7 +576,7 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         error.message,
       );
 
-      const status = isWawpError
+      const status = isOtpError
         ? error.statusCode
         : error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED' ? 503 : 500;
       return res.status(status).json({
@@ -422,13 +584,16 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         error_code: code,
         error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? 'خدمة المصادقة غير مُهيأة على الخادم.'
-          : code === 'WAWP_NOT_CONFIGURED'
+          : code === 'SMART_IMESSAGE_NOT_CONFIGURED' ||
+              code === 'SMART_IMESSAGE_INVALID_CONFIGURATION' ||
+              code === 'OTP_HASH_NOT_CONFIGURED'
           ? 'خدمة واتساب غير مُهيأة على الخادم. يرجى التواصل مع الدعم.'
-          : code === 'WAWP_AUTH_FAILED'
-            ? 'بيانات اتصال واتساب غير صالحة. يرجى التواصل مع الدعم.'
-            : code === 'WAWP_SESSION_NOT_FOUND'
-              ? 'جلسة واتساب غير موجودة أو غير نشطة. تحقق من WAWP_INSTANCE_ID وحالة الجلسة في لوحة Wawp.'
-              : code === 'WAWP_RATE_LIMITED'
+          : code === 'SMART_IMESSAGE_AUTH_FAILED'
+            ? 'بيانات اتصال خدمة واتساب غير صالحة. يرجى التواصل مع الدعم.'
+            : code === 'SMART_IMESSAGE_INSTANCE_NOT_FOUND'
+              ? 'اسم جلسة واتساب غير صحيح أو غير نشط. تحقق من SMART_IMESSAGE_INSTANCE_NAME.'
+              : code === 'SMART_IMESSAGE_RATE_LIMITED' ||
+                  code === 'OTP_RATE_LIMITED'
                 ? 'تم طلب رمز تحقق مؤخرًا. انتظر قليلًا ثم حاول مرة أخرى.'
             : 'تعذر إرسال رمز التحقق عبر واتساب. حاول مرة أخرى لاحقًا.',
       });
@@ -526,7 +691,15 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
           });
         }
       }
-      await verifyWhatsAppOtp(phone, otp);
+      const otpResult = await verifyOtpChallenge(phoneKey, otp);
+      if (!otpResult?.verified) {
+        const code = otpResult?.code ?? 'OTP_INVALID';
+        throw new WhatsAppOtpError(
+          'The submitted OTP is invalid or expired',
+          code,
+          code === 'OTP_RATE_LIMITED' ? 429 : 400,
+        );
+      }
       if (phoneChange) {
         const now = Date.now();
         await storePhoneChangeVerification(phoneChange.uid, {
@@ -571,14 +744,14 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       });
 
     } catch (error) {
-      const isWawpError = error instanceof WawpError;
-      const code = isWawpError
+      const isOtpError = error instanceof WhatsAppOtpError;
+      const code = isOtpError
         ? error.code
         : error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? error.code
           : 'OTP_SESSION_FAILED';
       console.error('WhatsApp OTP verification failed:', code, error.message);
-      const status = isWawpError
+      const status = isOtpError
         ? error.statusCode
         : error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED' ? 503 : 500;
       return res.status(status).json({
@@ -588,14 +761,10 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
             ? 'خدمة المصادقة غير مُهيأة على الخادم.'
             : code === 'OTP_SESSION_FAILED'
               ? 'تعذر تهيئة جلسة الحساب بعد التحقق.'
-              : code === 'WAWP_NOT_CONFIGURED'
-            ? 'خدمة واتساب غير مُهيأة على الخادم. يرجى التواصل مع الدعم.'
-            : code === 'WAWP_AUTH_FAILED'
-              ? 'بيانات اتصال واتساب غير صالحة. يرجى التواصل مع الدعم.'
-              : code === 'WAWP_RATE_LIMITED'
-                ? 'تجاوزت عدد محاولات التحقق. انتظر قليلًا ثم حاول مرة أخرى.'
-                : code === 'WAWP_SESSION_NOT_FOUND'
-                  ? 'جلسة واتساب غير موجودة أو غير نشطة. تحقق من الإعدادات.'
+              : code === 'OTP_NOT_REQUESTED'
+                ? 'لم يتم طلب رمز تحقق لهذا الرقم أو انتهت صلاحيته.'
+                : code === 'OTP_ATTEMPTS_EXHAUSTED'
+                  ? 'تجاوزت عدد محاولات التحقق. اطلب رمزًا جديدًا.'
                   : 'رمز التحقق غير صحيح أو انتهت صلاحيته.',
         });
     }
@@ -803,4 +972,6 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
 
 const router = createAuthRouter();
 router.createAuthRouter = createAuthRouter;
+router.sendWhatsAppOtp = sendWhatsAppOtp;
+router.createOtpChallenge = createOtpChallenge;
 module.exports = router;
