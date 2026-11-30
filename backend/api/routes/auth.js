@@ -1,5 +1,6 @@
 const express = require('express');
 const crypto = require('crypto');
+const { OAuth2Client } = require('google-auth-library');
 const {
   getFirebaseAuth,
   getFirebaseDatabase,
@@ -16,6 +17,7 @@ const NABDAOTP_SEND_URL =
   'https://api.nabdaotp.com/api/v1/messages/otp/send';
 const NABDAOTP_VERIFY_URL =
   'https://api.nabdaotp.com/api/v1/messages/otp/verify';
+const googleOAuthClient = new OAuth2Client();
 
 class OtpVerificationError extends Error {
   constructor(message, code, statusCode) {
@@ -318,6 +320,34 @@ function createFirebaseDependencies() {
     }
     return null;
   };
+  const verifyGoogleIdentityToken = async (idToken) => {
+    const audience = String(process.env.GOOGLE_WEB_CLIENT_ID ?? '').trim();
+    if (!audience) {
+      const error = new Error('Google sign-in is not configured');
+      error.code = 'GOOGLE_SIGN_IN_NOT_CONFIGURED';
+      throw error;
+    }
+
+    try {
+      const ticket = await googleOAuthClient.verifyIdToken({
+        idToken,
+        audience,
+      });
+      return ticket.getPayload();
+    } catch {
+      const error = new Error('Google ID token is invalid');
+      error.code = 'INVALID_GOOGLE_ID_TOKEN';
+      throw error;
+    }
+  };
+  const findGoogleAuthUserByEmail = async (email) => {
+    try {
+      return await getFirebaseAuth().getUserByEmail(email);
+    } catch (error) {
+      if (error.code === 'auth/user-not-found') return null;
+      throw error;
+    }
+  };
 
   return {
     readProfile,
@@ -366,6 +396,8 @@ function createFirebaseDependencies() {
     },
     findProfileByVerifiedEmail,
     findProfileByGoogleIdentity,
+    verifyGoogleIdentityToken,
+    findGoogleAuthUserByEmail,
     syncAuthIndex: (uid, profileId, profile) =>
       getFirebaseDatabase().ref().update({
         [`auth_index/${uid}/phone`]: profile.phone ?? null,
@@ -424,6 +456,12 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     resolveProfile,
     findProfileByVerifiedEmail = async () => null,
     findProfileByGoogleIdentity = async () => null,
+    verifyGoogleIdentityToken = async () => {
+      const error = new Error('Google sign-in is not configured');
+      error.code = 'GOOGLE_SIGN_IN_NOT_CONFIGURED';
+      throw error;
+    },
+    findGoogleAuthUserByEmail = async () => null,
     syncAuthIndex,
     storeOtpChallenge = async () => {},
     markOtpDeliveryFailed = async () => {},
@@ -440,6 +478,73 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     updateProfilePassword,
     updateAuthPassword,
   } = dependencies;
+
+  router.post('/google/preflight', async (req, res) => {
+    const idToken = String(req.body?.id_token ?? '').trim();
+    if (!idToken) {
+      return res.status(400).json({ error_code: 'google_token_required' });
+    }
+
+    let identity;
+    try {
+      identity = await verifyGoogleIdentityToken(idToken);
+    } catch (error) {
+      if (error.code === 'GOOGLE_SIGN_IN_NOT_CONFIGURED') {
+        return res.status(503).json({
+          error_code: 'google_sign_in_not_configured',
+        });
+      }
+      if (error.code === 'INVALID_GOOGLE_ID_TOKEN') {
+        return res.status(401).json({ error_code: 'invalid_google_token' });
+      }
+      console.error('Google sign-in preflight verification failed');
+      return res.status(500).json({ error_code: 'google_preflight_failed' });
+    }
+
+    const email = String(identity?.email ?? '').trim().toLowerCase();
+    if (!email || identity.email_verified !== true) {
+      return res.status(401).json({ error_code: 'verified_google_email_required' });
+    }
+
+    try {
+      const profileMatch =
+        (await findProfileByGoogleIdentity(identity.sub, email)) ??
+        (await findProfileByVerifiedEmail(email));
+      if (!profileMatch) {
+        return res.status(404).json({
+          success: false,
+          error_code: 'account_not_found',
+          name: String(identity.name ?? '').trim(),
+          email,
+        });
+      }
+
+      const authUser = await findGoogleAuthUserByEmail(email);
+      const hasGoogleProvider = authUser?.providerData?.some(
+        (provider) => provider.providerId === 'google.com',
+      );
+      const profile = profileMatch.profile ?? {};
+      const linkedUid = String(
+        profile.auth_uid ?? profile.authUid ?? profile.google_uid ?? '',
+      ).trim();
+      const profileId = String(profileMatch.profileId ?? '').trim();
+      const isLinked =
+        hasGoogleProvider &&
+        (linkedUid === authUser.uid || profileId === authUser.uid);
+
+      if (!isLinked) {
+        return res.status(409).json({
+          success: false,
+          error_code: 'google_account_link_required',
+        });
+      }
+
+      return res.json({ success: true });
+    } catch (error) {
+      console.error('Google sign-in preflight lookup failed:', error.code ?? 'unknown');
+      return res.status(500).json({ error_code: 'google_preflight_failed' });
+    }
+  });
 
   async function resolvePhoneChange(req, phone) {
     const authorization = req.headers.authorization ?? '';

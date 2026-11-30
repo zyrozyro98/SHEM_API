@@ -25,6 +25,13 @@ async function startAuthApp(dependencies = {}) {
     syncVerifiedEmail: async () => {},
     updateGoogleLink: async () => {},
     findProfileByGoogleIdentity: async () => null,
+    verifyGoogleIdentityToken: async () => ({
+      sub: 'google-subject',
+      email: 'google@example.com',
+      email_verified: true,
+      name: 'Google User',
+    }),
+    findGoogleAuthUserByEmail: async () => null,
     updateCustomClaims: async () => {},
     updateProfilePassword: async () => {},
     updateAuthPassword: async () => {},
@@ -41,6 +48,107 @@ test('production auth dependencies wire the Nabda OTP sender and challenge build
 
   assert.equal(dependencies.sendOtpMessage, authRouter.sendWhatsAppOtp);
   assert.equal(dependencies.buildOtpChallenge, authRouter.createOtpChallenge);
+  assert.equal(typeof dependencies.verifyGoogleIdentityToken, 'function');
+  assert.equal(typeof dependencies.findGoogleAuthUserByEmail, 'function');
+});
+
+test('Google preflight returns verified signup details without creating an auth user', async () => {
+  let authLookupAttempted = false;
+  const server = await startAuthApp({
+    verifyGoogleIdentityToken: async (idToken) => {
+      assert.equal(idToken, 'verified-google-token');
+      return {
+        sub: 'google-subject',
+        email: 'google@example.com',
+        email_verified: true,
+        name: 'Google User',
+      };
+    },
+    findGoogleAuthUserByEmail: async () => {
+      authLookupAttempted = true;
+      return null;
+    },
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/google/preflight`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id_token: 'verified-google-token' }),
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 404);
+    assert.equal(result.error_code, 'account_not_found');
+    assert.equal(result.name, 'Google User');
+    assert.equal(result.email, 'google@example.com');
+    assert.equal(authLookupAttempted, false);
+  } finally {
+    server.close();
+  }
+});
+
+test('Google preflight allows only an existing linked Firebase account', async () => {
+  const server = await startAuthApp({
+    findProfileByGoogleIdentity: async () => ({
+      profileId: 'profile-1',
+      profile: { auth_uid: 'firebase-google-uid' },
+    }),
+    findGoogleAuthUserByEmail: async () => ({
+      uid: 'firebase-google-uid',
+      providerData: [{ providerId: 'google.com' }],
+    }),
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/google/preflight`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id_token: 'verified-google-token' }),
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(result.success, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('Google preflight rejects a SHEM profile without a linked Google provider', async () => {
+  const server = await startAuthApp({
+    findProfileByGoogleIdentity: async () => ({
+      profileId: 'profile-1',
+      profile: { auth_uid: 'phone-user' },
+    }),
+    findGoogleAuthUserByEmail: async () => ({
+      uid: 'phone-user',
+      providerData: [{ providerId: 'password' }],
+    }),
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/google/preflight`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id_token: 'verified-google-token' }),
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 409);
+    assert.equal(result.error_code, 'google_account_link_required');
+  } finally {
+    server.close();
+  }
 });
 
 function hashPassword(password) {

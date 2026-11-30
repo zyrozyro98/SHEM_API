@@ -23,6 +23,7 @@ npm run dev
 
 Endpoints (authenticated endpoints require `Authorization: Bearer <access_token>`):
 - `GET /config/google-sign-in` - public Google Web OAuth client ID for Flutter Web
+- `POST /auth/google/preflight` - verify a Google identity and check for a linked SHEM account without creating a Firebase Auth user
 - `GET /products` - public list of available products
 - `GET /products/:id` - product detail
 - `POST /products` - create product (merchant/admin)
