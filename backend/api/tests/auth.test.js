@@ -76,7 +76,11 @@ test('request-otp sends an OTP through the Smart iMessage text API', async () =>
 
     statusUrl = String(url);
     statusAuthorization = options.headers.Authorization;
-    return new Response(JSON.stringify({ id: 42, status: 'delivered' }), {
+    return new Response(JSON.stringify({
+      id: 42,
+      status: 'delivered',
+      ack: 'device',
+    }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
@@ -1015,7 +1019,11 @@ test('request-otp rejects a message the service marks as undeliverable', async (
         status: 202,
       });
     }
-    return new Response(JSON.stringify({ id: 43, status: 'unsent' }), {
+    return new Response(JSON.stringify({
+      id: 43,
+      status: 'unsent',
+      ack: 'failed',
+    }), {
       status: 200,
     });
   };
@@ -1045,6 +1053,70 @@ test('request-otp rejects a message the service marks as undeliverable', async (
   } finally {
     server.close();
     global.fetch = originalFetch;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('request-otp does not treat server acknowledgement as device delivery', async () => {
+  const originalFetch = global.fetch;
+  const originalSetTimeout = global.setTimeout;
+  const originalEnvironment = Object.fromEntries([
+    'SMART_IMESSAGE_API_URL',
+    'SMART_IMESSAGE_INSTANCE_NAME',
+    'SMART_IMESSAGE_API_TOKEN',
+  ].map((key) => [key, process.env[key]]));
+  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
+  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
+  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  global.setTimeout = (callback) => originalSetTimeout(callback, 0);
+  global.fetch = async (url, options) => {
+    if (!String(url).startsWith('https://smart.example/')) {
+      return originalFetch(url, options);
+    }
+    if (options.method === 'POST') {
+      return new Response(JSON.stringify({ sent: true, id: 44 }), {
+        status: 202,
+      });
+    }
+    return new Response(JSON.stringify({
+      id: 44,
+      status: 'delivered',
+      ack: 'server',
+    }), {
+      status: 200,
+    });
+  };
+
+  let invalidatedChallenge = false;
+  const server = await startAuthApp({
+    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    markOtpDeliveryFailed: async () => {
+      invalidatedChallenge = true;
+    },
+  });
+  const { port } = server.address();
+
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/auth/request-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '0771234567' }),
+    });
+    const json = await response.json();
+
+    assert.equal(response.status, 504);
+    assert.equal(json.success, false);
+    assert.equal(json.error_code, 'SMART_IMESSAGE_DELIVERY_PENDING');
+    assert.equal(json.provider_delivery_status, 'delivered');
+    assert.equal(json.provider_delivery_ack, 'server');
+    assert.equal(invalidatedChallenge, false);
+  } finally {
+    server.close();
+    global.fetch = originalFetch;
+    global.setTimeout = originalSetTimeout;
     for (const [key, value] of Object.entries(originalEnvironment)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;

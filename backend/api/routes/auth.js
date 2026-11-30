@@ -16,11 +16,13 @@ const DELIVERY_STATUS_POLL_ATTEMPTS = 8;
 const DELIVERY_STATUS_POLL_INTERVAL_MS = 1500;
 
 class WhatsAppOtpError extends Error {
-  constructor(message, code, statusCode) {
+  constructor(message, code, statusCode, details = {}) {
     super(message);
     this.name = 'WhatsAppOtpError';
     this.code = code;
     this.statusCode = statusCode;
+    this.deliveryStatus = details.deliveryStatus;
+    this.deliveryAck = details.deliveryAck;
   }
 }
 
@@ -184,6 +186,7 @@ const sendWhatsAppOtp = async (phone, otp) => {
   }
 
   let deliveryStatus = '';
+  let deliveryAck = '';
   for (let attempt = 0; attempt < DELIVERY_STATUS_POLL_ATTEMPTS; attempt += 1) {
     if (attempt > 0) {
       await new Promise((resolve) =>
@@ -241,22 +244,29 @@ const sendWhatsAppOtp = async (phone, otp) => {
     }
 
     deliveryStatus = statusData.status.toLowerCase();
-    if (deliveryStatus === 'delivered' || deliveryStatus === 'read') {
-      return { ...data, deliveryStatus };
+    deliveryAck = String(statusData.ack ?? '').toLowerCase();
+    if (
+      deliveryStatus === 'read' ||
+      (deliveryStatus === 'delivered' &&
+        ['device', 'read'].includes(deliveryAck))
+    ) {
+      return { ...data, deliveryStatus, deliveryAck };
     }
     if (['unsent', 'invalid', 'expired'].includes(deliveryStatus)) {
       throw new WhatsAppOtpError(
-        `Smart iMessage could not deliver message ${data.id} (status: ${deliveryStatus})`,
+        `Smart iMessage could not deliver message ${data.id} (status: ${deliveryStatus}, ack: ${deliveryAck || 'unknown'})`,
         'SMART_IMESSAGE_DELIVERY_FAILED',
         502,
+        { deliveryStatus, deliveryAck },
       );
     }
   }
 
   throw new WhatsAppOtpError(
-    `Smart iMessage has not confirmed delivery for message ${data.id} (status: ${deliveryStatus || 'unknown'})`,
+    `Smart iMessage has not confirmed delivery for message ${data.id} (status: ${deliveryStatus || 'unknown'}, ack: ${deliveryAck || 'unknown'})`,
     'SMART_IMESSAGE_DELIVERY_PENDING',
     504,
+    { deliveryStatus, deliveryAck },
   );
 };
 
@@ -630,7 +640,14 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       const challenge = buildOtpChallenge(phoneKey, otp);
       await storeOtpChallenge(phoneKey, challenge);
       try {
-        await sendOtpMessage(phone, otp);
+        const delivery = await sendOtpMessage(phone, otp);
+        if (delivery?.id) {
+          console.info('WhatsApp OTP delivery confirmed:', {
+            messageId: delivery.id,
+            status: delivery.deliveryStatus,
+            ack: delivery.deliveryAck,
+          });
+        }
       } catch (error) {
         if (error.code !== 'SMART_IMESSAGE_DELIVERY_PENDING') {
           try {
@@ -668,6 +685,12 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       return res.status(status).json({
         success: false,
         error_code: code,
+        ...(error?.deliveryStatus
+          ? { provider_delivery_status: error.deliveryStatus }
+          : {}),
+        ...(error?.deliveryAck
+          ? { provider_delivery_ack: error.deliveryAck }
+          : {}),
         error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? 'خدمة المصادقة غير مُهيأة على الخادم.'
           : code === 'SMART_IMESSAGE_NOT_CONFIGURED' ||

@@ -92,7 +92,8 @@ build arguments or app code. The backend generates a six-digit code, stores
 only its HMAC in Firebase for five minutes, and sends it with
 `POST /api/v1/messages/text?instance_name=...` using the bearer token. It then
 checks `GET /api/v1/messages/{id}` and reports success only after the provider
-confirms delivery (`delivered` or `read`), rather than treating a queued message
+confirms delivery to the recipient device (`delivered` with a `device`/`read`
+acknowledgment, or `read`), rather than treating a queued/server acknowledgment
 as delivered. Submitted codes are checked once on the backend, with a
 five-attempt limit and a one-minute resend cooldown; the messaging API does not
 provide an OTP verify endpoint.
