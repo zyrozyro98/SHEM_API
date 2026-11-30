@@ -1013,6 +1013,42 @@ test('request-otp rejects OTP.dev responses without a verification ID', async ()
   }
 });
 
+test('request-otp reports an accepted provider request if challenge persistence fails', async () => {
+  let invalidatedChallenge;
+  const server = await startAuthApp({
+    sendOtpMessage: async () => ({ id: 'message-accepted' }),
+    updateOtpChallenge: async () => {
+      throw new authRouter.OtpVerificationError(
+        'Could not associate OTP.dev verification',
+        'OTP_CHALLENGE_UPDATE_FAILED',
+        503,
+        { providerMessageId: 'message-accepted' },
+      );
+    },
+    markOtpDeliveryFailed: async (phoneKey, challengeId) => {
+      invalidatedChallenge = { phoneKey, challengeId };
+    },
+  });
+  const { port } = server.address();
+
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/auth/request-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '0771234567' }),
+    });
+    const json = await response.json();
+
+    assert.equal(response.status, 503);
+    assert.equal(json.error_code, 'OTP_CHALLENGE_UPDATE_FAILED');
+    assert.equal(json.provider_message_id, 'message-accepted');
+    assert.match(json.error, /قبلت OTP\.dev/);
+    assert.equal(invalidatedChallenge.phoneKey, '967771234567');
+  } finally {
+    server.close();
+  }
+});
+
 test('request-otp reports OTP.dev rate limits and invalidates the challenge', async () => {
   const originalFetch = global.fetch;
   const originalApiKey = process.env.OTP_DEV_API_KEY;

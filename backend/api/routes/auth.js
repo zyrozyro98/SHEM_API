@@ -16,11 +16,12 @@ const OTP_DEV_VERIFICATIONS_URL = 'https://api.otp.dev/v1/verifications';
 const OTP_CODE_LENGTH = 6;
 
 class OtpVerificationError extends Error {
-  constructor(message, code, statusCode) {
+  constructor(message, code, statusCode, details = {}) {
     super(message);
     this.name = 'OtpVerificationError';
     this.code = code;
     this.statusCode = statusCode;
+    this.providerMessageId = details.providerMessageId;
   }
 }
 
@@ -204,7 +205,23 @@ function createFirebaseDependencies() {
     }
   };
   const updateOtpChallenge = async (phoneKey, challengeId, delivery) => {
-    const result = await otpChallengeReference(phoneKey).transaction(
+    const reference = otpChallengeReference(phoneKey);
+    const snapshot = await reference.once('value');
+    const currentChallenge = snapshot.val();
+    if (
+      !currentChallenge ||
+      currentChallenge.id !== challengeId ||
+      currentChallenge.status !== 'pending'
+    ) {
+      throw new OtpVerificationError(
+        'Could not associate the OTP.dev verification with its challenge',
+        'OTP_CHALLENGE_UPDATE_FAILED',
+        503,
+        { providerMessageId: delivery.id },
+      );
+    }
+
+    const result = await reference.transaction(
       (current) => {
         if (
           !current ||
@@ -229,6 +246,7 @@ function createFirebaseDependencies() {
         'Could not associate the OTP.dev verification with its challenge',
         'OTP_CHALLENGE_UPDATE_FAILED',
         503,
+        { providerMessageId: delivery.id },
       );
     }
   };
@@ -603,12 +621,12 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       await storeOtpChallenge(phoneKey, challenge);
       try {
         const delivery = await sendOtpMessage(phone);
-        await updateOtpChallenge(phoneKey, challenge.id, delivery);
         if (delivery?.id) {
-          console.info('OTP.dev WhatsApp verification request accepted:', {
+          console.info('OTP.dev WhatsApp verification accepted:', {
             messageId: delivery.id,
           });
         }
+        await updateOtpChallenge(phoneKey, challenge.id, delivery);
       } catch (error) {
         try {
           await markOtpDeliveryFailed(phoneKey, challenge.id);
@@ -644,8 +662,13 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       return res.status(status).json({
         success: false,
         error_code: code,
+        ...(error?.providerMessageId
+          ? { provider_message_id: error.providerMessageId }
+          : {}),
         error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? 'خدمة المصادقة غير مُهيأة على الخادم.'
+          : code === 'OTP_CHALLENGE_UPDATE_FAILED'
+            ? 'قبلت OTP.dev طلب الإرسال لكن تعذر حفظ التحقق محليًا. افحص رسائل واتساب قبل طلب رمز آخر.'
           : code === 'OTP_DEV_NOT_CONFIGURED'
             ? 'مفتاح OTP.dev غير مُهيأ على الخادم.'
             : code === 'OTP_DEV_AUTH_FAILED'
@@ -1041,4 +1064,5 @@ router.createAuthRouter = createAuthRouter;
 router.sendWhatsAppOtp = sendWhatsAppOtp;
 router.verifyOtpWithOtpDev = verifyOtpWithOtpDev;
 router.createOtpChallenge = createOtpChallenge;
+router.OtpVerificationError = OtpVerificationError;
 module.exports = router;
