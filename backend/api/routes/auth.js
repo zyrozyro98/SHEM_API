@@ -12,16 +12,17 @@ const {
 const OTP_LIFETIME_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
-const OTP_DEV_VERIFICATIONS_URL = 'https://api.otp.dev/v1/verifications';
-const OTP_CODE_LENGTH = 6;
+const NABDAOTP_SEND_URL =
+  'https://api.nabdaotp.com/api/v1/messages/otp/send';
+const NABDAOTP_VERIFY_URL =
+  'https://api.nabdaotp.com/api/v1/messages/otp/verify';
 
 class OtpVerificationError extends Error {
-  constructor(message, code, statusCode, details = {}) {
+  constructor(message, code, statusCode) {
     super(message);
     this.name = 'OtpVerificationError';
     this.code = code;
     this.statusCode = statusCode;
-    this.providerMessageId = details.providerMessageId;
   }
 }
 
@@ -47,82 +48,76 @@ const normalizePhone = (value = '') => {
   return `+967${withoutCountry}`;
 };
 
-const getOtpDevApiKey = () => {
-  const apiKey = String(process.env.OTP_DEV_API_KEY ?? '').trim();
-  if (!apiKey) {
+const getNabdaOtpApiToken = () => {
+  const apiToken = String(process.env.NABDAOTP_API_TOKEN ?? '').trim();
+  if (!apiToken) {
     throw new OtpVerificationError(
-      'OTP.dev API key is not configured',
-      'OTP_DEV_NOT_CONFIGURED',
+      'Nabda OTP API token is not configured',
+      'NABDAOTP_NOT_CONFIGURED',
       503,
     );
   }
-  return apiKey;
+  return apiToken;
 };
 
-const requestOtpDev = async (url, options, operation) => {
-  const apiKey = getOtpDevApiKey();
-  let response;
+const requestNabdaOtp = async (url, payload, operation) => {
+  const apiToken = getNabdaOtpApiToken();
   try {
-    response = await fetch(url, {
-      ...options,
+    return await fetch(url, {
+      method: 'POST',
       headers: {
         Accept: 'application/json',
-        ...options.headers,
-        'X-OTP-Key': apiKey,
+        'Content-Type': 'application/json',
+        Authorization: apiToken,
       },
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15000),
     });
   } catch (error) {
-    const transportCode = String(
-      error?.cause?.code ?? error?.code ?? error?.name ?? 'unknown',
-    ).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50);
+    const transportCodes = [
+      error?.cause?.code,
+      ...(Array.isArray(error?.cause?.errors)
+        ? error.cause.errors.map((cause) => cause?.code)
+        : []),
+      error?.code,
+      error?.name,
+    ].filter(Boolean);
+    const transportCode = [...new Set(transportCodes)]
+      .join('_')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 50);
     throw new OtpVerificationError(
-      `OTP.dev ${operation} request failed (${transportCode || 'unknown'})`,
-      'OTP_DEV_REQUEST_FAILED',
+      `Nabda OTP ${operation} request failed (${transportCode || 'unknown'})`,
+      'NABDAOTP_REQUEST_FAILED',
       502,
     );
   }
+};
 
-  const responseText = await response.text();
-  let data;
-  try {
-    data = responseText ? JSON.parse(responseText) : null;
-  } catch {
-    if (response.ok) {
-      throw new OtpVerificationError(
-        `OTP.dev returned a non-JSON ${operation} response`,
-        'OTP_DEV_INVALID_RESPONSE',
-        502,
-      );
-    }
-  }
-
-  if (!response.ok) {
-    const code = response.status === 401 || response.status === 403
-      ? 'OTP_DEV_AUTH_FAILED'
+const createNabdaOtpHttpError = (response, operation) => {
+  const code = response.status === 401
+    ? 'NABDAOTP_AUTH_FAILED'
+    : response.status === 403
+      ? 'NABDAOTP_INSTANCE_SUSPENDED'
       : response.status === 429
-        ? 'OTP_DEV_RATE_LIMITED'
-        : `OTP_DEV_HTTP_${response.status}`;
-    throw new OtpVerificationError(
-      `OTP.dev ${operation} request failed with status ${response.status}`,
-      code,
-      response.status === 429 ? 429 : 502,
-    );
-  }
-
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    throw new OtpVerificationError(
-      `OTP.dev returned an invalid ${operation} response`,
-      'OTP_DEV_INVALID_RESPONSE',
-      502,
-    );
-  }
-  return data;
+        ? 'NABDAOTP_RATE_LIMITED'
+        : `NABDAOTP_HTTP_${response.status}`;
+  const statusCode = response.status === 429
+    ? 429
+    : response.status === 403
+      ? 503
+      : 502;
+  return new OtpVerificationError(
+    `Nabda OTP ${operation} request failed with status ${response.status}`,
+    code,
+    statusCode,
+  );
 };
 
 const createOtpChallenge = (now = Date.now()) => ({
   id: crypto.randomBytes(16).toString('hex'),
   status: 'pending',
+  provider_accepted: false,
   attempts: 0,
   created_at_ms: now,
   expires_at_ms: now + OTP_LIFETIME_MS,
@@ -131,55 +126,27 @@ const createOtpChallenge = (now = Date.now()) => ({
 
 const sendWhatsAppOtp = async (phone) => {
   const normalizedPhone = String(phone).replace(/\D/g, '');
-  const data = await requestOtpDev(OTP_DEV_VERIFICATIONS_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      data: {
-        channel: 'whatsapp',
-        phone: normalizedPhone,
-        code_length: OTP_CODE_LENGTH,
-      },
-    }),
-  }, 'verification creation');
-  if (typeof data.message_id !== 'string' || !data.message_id.trim()) {
-    throw new OtpVerificationError(
-      'OTP.dev returned no verification message ID',
-      'OTP_DEV_INVALID_RESPONSE',
-      502,
-    );
+  const response = await requestNabdaOtp(
+    NABDAOTP_SEND_URL,
+    { phone: normalizedPhone },
+    'send',
+  );
+  if (!response.ok) {
+    throw createNabdaOtpHttpError(response, 'send');
   }
-  return {
-    id: data.message_id,
-    accountId: typeof data.account_id === 'string' ? data.account_id : '',
-  };
 };
 
-const verifyOtpWithOtpDev = async (phoneKey, otp, expectedMessageId) => {
-  const endpoint = new URL(OTP_DEV_VERIFICATIONS_URL);
-  endpoint.searchParams.set('code', otp);
-  endpoint.searchParams.set('phone', phoneKey);
-  const data = await requestOtpDev(
-    endpoint,
-    { method: 'GET' },
-    'verification check',
+const verifyOtpWithNabdaOtp = async (phoneKey, otp) => {
+  const response = await requestNabdaOtp(
+    NABDAOTP_VERIFY_URL,
+    { phone: phoneKey, code: otp },
+    'verify',
   );
-  if (!Array.isArray(data.data)) {
-    throw new OtpVerificationError(
-      'OTP.dev returned an invalid verification response',
-      'OTP_DEV_INVALID_RESPONSE',
-      502,
-    );
+  if (response.status === 400) return false;
+  if (!response.ok) {
+    throw createNabdaOtpHttpError(response, 'verify');
   }
-
-  return data.data.some((verification) =>
-    verification &&
-    String(verification.message_id ?? '').toLowerCase() ===
-      String(expectedMessageId).toLowerCase() &&
-    String(verification.phone ?? '').replace(/\D/g, '') === phoneKey,
-  );
+  return true;
 };
 
 function createFirebaseDependencies() {
@@ -207,7 +174,7 @@ function createFirebaseDependencies() {
       );
     }
   };
-  const updateOtpChallenge = async (phoneKey, challengeId, delivery) => {
+  const updateOtpChallenge = async (phoneKey, challengeId) => {
     const reference = otpChallengeReference(phoneKey);
     const snapshot = await reference.once('value');
     const currentChallenge = snapshot.val();
@@ -217,10 +184,9 @@ function createFirebaseDependencies() {
       currentChallenge.status !== 'pending'
     ) {
       throw new OtpVerificationError(
-        'Could not associate the OTP.dev verification with its challenge',
+        'Could not associate the Nabda OTP verification with its challenge',
         'OTP_CHALLENGE_UPDATE_FAILED',
         503,
-        { providerMessageId: delivery.id },
       );
     }
 
@@ -235,10 +201,7 @@ function createFirebaseDependencies() {
         }
         return {
           ...current,
-          provider_message_id: delivery.id,
-          ...(delivery.accountId
-            ? { provider_account_id: delivery.accountId }
-            : {}),
+          provider_accepted: true,
         };
       },
       undefined,
@@ -246,10 +209,9 @@ function createFirebaseDependencies() {
     );
     if (!result.committed) {
       throw new OtpVerificationError(
-        'Could not associate the OTP.dev verification with its challenge',
+        'Could not associate the Nabda OTP verification with its challenge',
         'OTP_CHALLENGE_UPDATE_FAILED',
         503,
-        { providerMessageId: delivery.id },
       );
     }
   };
@@ -260,8 +222,7 @@ function createFirebaseDependencies() {
         return {
           ...current,
           status: 'delivery_failed',
-          provider_message_id: null,
-          provider_account_id: null,
+          provider_accepted: false,
         };
       },
       undefined,
@@ -299,15 +260,11 @@ function createFirebaseDependencies() {
     if (Number(challenge.attempts ?? 0) >= OTP_MAX_ATTEMPTS) {
       return { verified: false, code: 'OTP_ATTEMPTS_EXHAUSTED' };
     }
-    if (!challenge.provider_message_id) {
+    if (challenge.provider_accepted !== true) {
       return { verified: false, code: 'OTP_INVALID' };
     }
 
-    const verifiedWithProvider = await verifyOtpWithOtpDev(
-      phoneKey,
-      otp,
-      challenge.provider_message_id,
-    );
+    const verifiedWithProvider = await verifyOtpWithNabdaOtp(phoneKey, otp);
     let resultCode;
     const result = await reference.transaction(
       (current) => {
@@ -336,8 +293,7 @@ function createFirebaseDependencies() {
           };
         }
 
-        if (verifiedWithProvider &&
-            current.provider_message_id === challenge.provider_message_id) {
+        if (verifiedWithProvider && current.provider_accepted === true) {
           resultCode = 'verified';
           return {
             ...current,
@@ -623,19 +579,15 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       const challenge = buildOtpChallenge();
       await storeOtpChallenge(phoneKey, challenge);
       try {
-        const delivery = await sendOtpMessage(phone);
-        if (delivery?.id) {
-          console.info('OTP.dev WhatsApp verification accepted:', {
-            messageId: delivery.id,
-          });
-        }
-        await updateOtpChallenge(phoneKey, challenge.id, delivery);
+        await sendOtpMessage(phone);
+        console.info('Nabda OTP WhatsApp send accepted');
+        await updateOtpChallenge(phoneKey, challenge.id);
       } catch (error) {
         try {
           await markOtpDeliveryFailed(phoneKey, challenge.id);
         } catch (cleanupError) {
           console.error(
-            'Failed to invalidate unsuccessful OTP.dev challenge:',
+            'Failed to invalidate unsuccessful Nabda OTP challenge:',
             cleanupError.message,
           );
         }
@@ -665,22 +617,21 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       return res.status(status).json({
         success: false,
         error_code: code,
-        ...(error?.providerMessageId
-          ? { provider_message_id: error.providerMessageId }
-          : {}),
         error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? 'خدمة المصادقة غير مُهيأة على الخادم.'
           : code === 'OTP_CHALLENGE_UPDATE_FAILED'
-            ? 'قبلت OTP.dev طلب الإرسال لكن تعذر حفظ التحقق محليًا. افحص رسائل واتساب قبل طلب رمز آخر.'
-          : code === 'OTP_DEV_NOT_CONFIGURED'
-            ? 'مفتاح OTP.dev غير مُهيأ على الخادم.'
-            : code === 'OTP_DEV_AUTH_FAILED'
-              ? 'مفتاح OTP.dev غير صالح. تحقق من إعدادات الخادم.'
-              : code === 'OTP_DEV_RATE_LIMITED' ||
+            ? 'قبلت خدمة Nabda OTP طلب الإرسال لكن تعذر حفظ التحقق محليًا. افحص رسائل واتساب قبل طلب رمز آخر.'
+          : code === 'NABDAOTP_NOT_CONFIGURED'
+            ? 'رمز خدمة Nabda OTP غير مُهيأ على الخادم.'
+            : code === 'NABDAOTP_AUTH_FAILED'
+              ? 'رمز خدمة Nabda OTP غير صالح. تحقق من إعدادات الخادم.'
+              : code === 'NABDAOTP_INSTANCE_SUSPENDED'
+                ? 'حساب خدمة Nabda OTP موقوف.'
+              : code === 'NABDAOTP_RATE_LIMITED' ||
                   code === 'OTP_RATE_LIMITED'
                 ? 'تم طلب رمز تحقق مؤخرًا. انتظر قليلًا ثم حاول مرة أخرى.'
-                : code === 'OTP_DEV_HTTP_400'
-                  ? 'رفضت خدمة OTP.dev رقم الهاتف أو إعداد طلب التحقق.'
+                : code === 'NABDAOTP_HTTP_400'
+                  ? 'رفضت خدمة Nabda OTP رقم الهاتف أو طلب الإرسال.'
             : 'تعذر إرسال رمز التحقق عبر واتساب. حاول مرة أخرى لاحقًا.',
       });
     }
@@ -845,11 +796,13 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
           error_code: code,
           error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
             ? 'خدمة المصادقة غير مُهيأة على الخادم.'
-            : code === 'OTP_DEV_NOT_CONFIGURED'
-              ? 'مفتاح OTP.dev غير مُهيأ على الخادم.'
-              : code === 'OTP_DEV_AUTH_FAILED'
-                ? 'مفتاح OTP.dev غير صالح. تحقق من إعدادات الخادم.'
-                : code === 'OTP_DEV_RATE_LIMITED'
+            : code === 'NABDAOTP_NOT_CONFIGURED'
+              ? 'رمز خدمة Nabda OTP غير مُهيأ على الخادم.'
+              : code === 'NABDAOTP_AUTH_FAILED'
+                ? 'رمز خدمة Nabda OTP غير صالح. تحقق من إعدادات الخادم.'
+                : code === 'NABDAOTP_INSTANCE_SUSPENDED'
+                  ? 'حساب خدمة Nabda OTP موقوف.'
+              : code === 'NABDAOTP_RATE_LIMITED'
                   ? 'تم تجاوز حد طلبات التحقق. حاول مرة أخرى لاحقًا.'
             : code === 'OTP_SESSION_FAILED'
               ? 'تعذر تهيئة جلسة الحساب بعد التحقق.'
@@ -1066,7 +1019,7 @@ const router = createAuthRouter();
 router.createAuthRouter = createAuthRouter;
 router.createFirebaseDependencies = createFirebaseDependencies;
 router.sendWhatsAppOtp = sendWhatsAppOtp;
-router.verifyOtpWithOtpDev = verifyOtpWithOtpDev;
+router.verifyOtpWithNabdaOtp = verifyOtpWithNabdaOtp;
 router.createOtpChallenge = createOtpChallenge;
 router.OtpVerificationError = OtpVerificationError;
 module.exports = router;

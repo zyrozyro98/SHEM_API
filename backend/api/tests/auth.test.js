@@ -36,7 +36,7 @@ async function startAuthApp(dependencies = {}) {
   });
 }
 
-test('production auth dependencies wire the OTP.dev sender and challenge builder', () => {
+test('production auth dependencies wire the Nabda OTP sender and challenge builder', () => {
   const dependencies = authRouter.createFirebaseDependencies();
 
   assert.equal(dependencies.sendOtpMessage, authRouter.sendWhatsAppOtp);
@@ -47,35 +47,26 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
 }
 
-test('request-otp creates a provider-generated WhatsApp OTP with OTP.dev', async () => {
+test('request-otp sends a six-digit WhatsApp OTP through Nabda OTP', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
   let requestUrl;
   let requestPayload;
-  let requestApiKey;
+  let requestAuthorization;
   let savedChallenge;
   let updatedChallenge;
 
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
+    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
       return originalFetch(url, options);
     }
     requestUrl = String(url);
     requestPayload = JSON.parse(options.body);
-    requestApiKey = options.headers['X-OTP-Key'];
-    return new Response(JSON.stringify({
-      account_id: 'account-1',
-      message_id: 'message-42',
-      phone: '967771234567',
-      create_date: '2026-11-30 10:00:00',
-      expire_date: '2026-11-30 12:00:00',
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    requestAuthorization = options.headers.Authorization;
+    return new Response(null, { status: 200 });
   };
 
-  process.env.OTP_DEV_API_KEY = 'test-otp-dev-key';
+  process.env.NABDAOTP_API_TOKEN = 'test-nabda-otp-token';
 
   const server = await startAuthApp({
     sendOtpMessage: authRouter.sendWhatsAppOtp,
@@ -83,8 +74,8 @@ test('request-otp creates a provider-generated WhatsApp OTP with OTP.dev', async
     storeOtpChallenge: async (_phoneKey, challenge) => {
       savedChallenge = challenge;
     },
-    updateOtpChallenge: async (phoneKey, challengeId, delivery) => {
-      updatedChallenge = { phoneKey, challengeId, delivery };
+    updateOtpChallenge: async (phoneKey, challengeId) => {
+      updatedChallenge = { phoneKey, challengeId };
     },
   });
   const { port } = server.address();
@@ -101,28 +92,22 @@ test('request-otp creates a provider-generated WhatsApp OTP with OTP.dev', async
     assert.equal(json.success, true);
     assert.match(json.message, /طلب إرسال/i);
     const url = new URL(requestUrl);
-    assert.equal(url.pathname, '/v1/verifications');
-    assert.deepEqual(requestPayload, {
-      data: {
-        channel: 'whatsapp',
-        phone: '967771234567',
-        code_length: 6,
-      },
-    });
-    assert.equal(requestApiKey, 'test-otp-dev-key');
+    assert.equal(url.pathname, '/api/v1/messages/otp/send');
+    assert.deepEqual(requestPayload, { phone: '967771234567' });
+    assert.equal(requestAuthorization, 'test-nabda-otp-token');
     assert.equal(savedChallenge.status, 'pending');
+    assert.equal(savedChallenge.provider_accepted, false);
     assert.equal(savedChallenge.otp_hash, undefined);
     assert.equal(savedChallenge.salt, undefined);
     assert.deepEqual(updatedChallenge, {
       phoneKey: '967771234567',
       challengeId: savedChallenge.id,
-      delivery: { id: 'message-42', accountId: 'account-1' },
     });
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
@@ -915,7 +900,7 @@ test('verify-otp rejects a code the verifier marks invalid', async () => {
     if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('The injected verifier must not call OTP.dev');
+    throw new Error('The injected verifier must not call Nabda OTP');
   };
   const server = await startAuthApp({
     verifyOtpChallenge: async () => ({ verified: false, code: 'OTP_INVALID' }),
@@ -940,18 +925,16 @@ test('verify-otp rejects a code the verifier marks invalid', async () => {
   }
 });
 
-test('request-otp reports OTP.dev authorization failures', async () => {
+test('request-otp reports Nabda OTP authorization failures', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
+    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
       return originalFetch(url, options);
     }
-    return new Response(JSON.stringify({ message: 'Unauthorized' }), {
-      status: 401,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    assert.equal(options.headers.Authorization, 'demo-nabda-otp-token');
+    return new Response(null, { status: 401 });
   };
 
   const server = await startAuthApp({
@@ -969,22 +952,24 @@ test('request-otp reports OTP.dev authorization failures', async () => {
     const json = await response.json();
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'OTP_DEV_AUTH_FAILED');
+    assert.equal(json.error_code, 'NABDAOTP_AUTH_FAILED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
-test('OTP.dev transport failures log a safe network code', async () => {
+test('Nabda OTP transport failures expose safe nested network codes', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  process.env.OTP_DEV_API_KEY = 'test-otp-dev-key';
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  process.env.NABDAOTP_API_TOKEN = 'test-nabda-otp-token';
   global.fetch = async () => {
     const error = new TypeError('fetch failed');
-    error.cause = { code: 'ENOTFOUND' };
+    error.cause = {
+      errors: [{ code: 'ETIMEDOUT' }, { code: 'ENETUNREACH' }],
+    };
     throw error;
   };
 
@@ -992,30 +977,29 @@ test('OTP.dev transport failures log a safe network code', async () => {
     await assert.rejects(
       authRouter.sendWhatsAppOtp('+967771234567'),
       (error) => {
-        assert.equal(error.code, 'OTP_DEV_REQUEST_FAILED');
-        assert.match(error.message, /ENOTFOUND/);
-        assert.equal(error.message.includes('test-otp-dev-key'), false);
+        assert.equal(error.code, 'NABDAOTP_REQUEST_FAILED');
+        assert.match(error.message, /ETIMEDOUT/);
+        assert.match(error.message, /ENETUNREACH/);
+        assert.equal(error.message.includes('test-nabda-otp-token'), false);
         return true;
       },
     );
   } finally {
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
-test('request-otp rejects OTP.dev responses without a verification ID', async () => {
+test('request-otp reports a suspended Nabda OTP instance', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
+    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
       return originalFetch(url, options);
     }
-    return new Response(JSON.stringify({}), {
-      status: 200,
-    });
+    return new Response(null, { status: 403 });
   };
 
   let invalidatedChallenge;
@@ -1035,28 +1019,27 @@ test('request-otp rejects OTP.dev responses without a verification ID', async ()
     });
     const json = await response.json();
 
-    assert.equal(response.status, 502);
+    assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'OTP_DEV_INVALID_RESPONSE');
+    assert.equal(json.error_code, 'NABDAOTP_INSTANCE_SUSPENDED');
     assert.equal(invalidatedChallenge.phoneKey, '967771234567');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
-test('request-otp reports an accepted provider request if challenge persistence fails', async () => {
+test('request-otp reports accepted delivery if challenge persistence fails', async () => {
   let invalidatedChallenge;
   const server = await startAuthApp({
-    sendOtpMessage: async () => ({ id: 'message-accepted' }),
+    sendOtpMessage: async () => {},
     updateOtpChallenge: async () => {
       throw new authRouter.OtpVerificationError(
-        'Could not associate OTP.dev verification',
+        'Could not associate Nabda OTP verification',
         'OTP_CHALLENGE_UPDATE_FAILED',
         503,
-        { providerMessageId: 'message-accepted' },
       );
     },
     markOtpDeliveryFailed: async (phoneKey, challengeId) => {
@@ -1075,25 +1058,22 @@ test('request-otp reports an accepted provider request if challenge persistence 
 
     assert.equal(response.status, 503);
     assert.equal(json.error_code, 'OTP_CHALLENGE_UPDATE_FAILED');
-    assert.equal(json.provider_message_id, 'message-accepted');
-    assert.match(json.error, /قبلت OTP\.dev/);
+    assert.match(json.error, /قبلت خدمة Nabda OTP/);
     assert.equal(invalidatedChallenge.phoneKey, '967771234567');
   } finally {
     server.close();
   }
 });
 
-test('request-otp reports OTP.dev rate limits and invalidates the challenge', async () => {
+test('request-otp reports Nabda OTP rate limits and invalidates the challenge', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
+    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
       return originalFetch(url, options);
     }
-    return new Response(JSON.stringify({ message: 'Rate limited' }), {
-      status: 429,
-    });
+    return new Response(null, { status: 429 });
   };
 
   let invalidatedChallenge;
@@ -1115,29 +1095,26 @@ test('request-otp reports OTP.dev rate limits and invalidates the challenge', as
 
     assert.equal(response.status, 429);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'OTP_DEV_RATE_LIMITED');
+    assert.equal(json.error_code, 'NABDAOTP_RATE_LIMITED');
     assert.equal(invalidatedChallenge.phoneKey, '967771234567');
     assert.ok(invalidatedChallenge.challengeId);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
-test('request-otp reports when OTP.dev rejects the request', async () => {
+test('request-otp reports when Nabda OTP rejects the request', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
+    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
       return originalFetch(url, options);
     }
-    return new Response(JSON.stringify({ message: 'Invalid phone' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return new Response(null, { status: 400 });
   };
 
   const server = await startAuthApp({
@@ -1155,25 +1132,25 @@ test('request-otp reports when OTP.dev rejects the request', async () => {
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'OTP_DEV_HTTP_400');
-    assert.match(json.error, /رفضت خدمة OTP\.dev/);
+    assert.equal(json.error_code, 'NABDAOTP_HTTP_400');
+    assert.match(json.error, /رفضت خدمة Nabda OTP/);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
-test('request-otp reports a missing OTP.dev key without sending', async () => {
+test('request-otp reports a missing Nabda OTP token without sending', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  delete process.env.OTP_DEV_API_KEY;
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  delete process.env.NABDAOTP_API_TOKEN;
   global.fetch = async (url, options) => {
     if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('Fetch must not be called without an OTP.dev API key');
+    throw new Error('Fetch must not be called without a Nabda OTP token');
   };
 
   const server = await startAuthApp({
@@ -1191,121 +1168,74 @@ test('request-otp reports a missing OTP.dev key without sending', async () => {
 
     assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'OTP_DEV_NOT_CONFIGURED');
+    assert.equal(json.error_code, 'NABDAOTP_NOT_CONFIGURED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
-test('request-otp rejects a non-JSON OTP.dev success response', async () => {
+test('verify-otp sends phone and code to Nabda OTP', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
-  global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
-      return originalFetch(url, options);
-    }
-    return new Response('verification created', { status: 200 });
-  };
-
-  const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
-  });
-  const { port } = server.address();
-
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/auth/request-otp`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: '0771234567' }),
-    });
-    const json = await response.json();
-
-    assert.equal(response.status, 502);
-    assert.equal(json.success, false);
-    assert.equal(json.error_code, 'OTP_DEV_INVALID_RESPONSE');
-  } finally {
-    server.close();
-    global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
-  }
-});
-
-test('verifyOtpWithOtpDev requires a matching phone and verification message ID', async () => {
-  const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
   let requestUrl;
-  let requestApiKey;
-  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  let requestPayload;
+  let requestAuthorization;
+  let requestMethod;
+  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
+    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
       return originalFetch(url, options);
     }
     requestUrl = String(url);
-    requestApiKey = options.headers['X-OTP-Key'];
-    return new Response(JSON.stringify({
-      data: [
-        { message_id: 'old-message', phone: '967771234567' },
-        { message_id: 'message-42', phone: '967771234568' },
-        { message_id: 'message-42', phone: '967771234567' },
-      ],
-      pagination: { number: 1, size: 3, total: 3 },
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    requestPayload = JSON.parse(options.body);
+    requestAuthorization = options.headers.Authorization;
+    requestMethod = options.method;
+    return new Response(null, { status: 200 });
   };
 
   try {
-    const verified = await authRouter.verifyOtpWithOtpDev(
+    const verified = await authRouter.verifyOtpWithNabdaOtp(
       '967771234567',
       '123456',
-      'message-42',
     );
-    const url = new URL(requestUrl);
-    assert.equal(url.pathname, '/v1/verifications');
-    assert.equal(url.searchParams.get('code'), '123456');
-    assert.equal(url.searchParams.get('phone'), '967771234567');
-    assert.equal(requestApiKey, 'demo-otp-dev-key');
+    assert.equal(requestUrl, 'https://api.nabdaotp.com/api/v1/messages/otp/verify');
+    assert.equal(requestMethod, 'POST');
+    assert.deepEqual(requestPayload, {
+      phone: '967771234567',
+      code: '123456',
+    });
+    assert.equal(requestAuthorization, 'demo-nabda-otp-token');
     assert.equal(verified, true);
   } finally {
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });
 
-test('verifyOtpWithOtpDev treats an empty result as an invalid code', async () => {
+test('verify-otp treats Nabda OTP 400 as an invalid or expired code', async () => {
   const originalFetch = global.fetch;
-  const originalApiKey = process.env.OTP_DEV_API_KEY;
-  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.otp.dev/')) {
+    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
       return originalFetch(url, options);
     }
-    return new Response(JSON.stringify({
-      data: [],
-      pagination: { number: 1, size: 1, total: 0 },
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return new Response(null, { status: 400 });
   };
 
   try {
-    const verified = await authRouter.verifyOtpWithOtpDev(
+    const verified = await authRouter.verifyOtpWithNabdaOtp(
       '967771234567',
       '123456',
-      'message-42',
     );
     assert.equal(verified, false);
   } finally {
     global.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
-    else process.env.OTP_DEV_API_KEY = originalApiKey;
+    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
+    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
   }
 });

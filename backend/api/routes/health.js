@@ -5,7 +5,7 @@ const requiredEnvironment = [
   'FIREBASE_SERVICE_ACCOUNT_JSON',
   'GITHUB_TOKEN',
   'GITHUB_REPOSITORY',
-  'OTP_DEV_API_KEY',
+  'NABDAOTP_API_TOKEN',
 ];
 
 function getMissingConfiguration(environment = process.env) {

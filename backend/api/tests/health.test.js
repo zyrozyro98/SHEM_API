@@ -17,7 +17,7 @@ test('readiness reports missing and invalid production configuration', async () 
     'FIREBASE_SERVICE_ACCOUNT_JSON',
     'GITHUB_TOKEN',
     'GITHUB_REPOSITORY',
-    'OTP_DEV_API_KEY',
+    'NABDAOTP_API_TOKEN',
   ].map((key) => [key, process.env[key]]));
   for (const key of Object.keys(originalEnvironment)) delete process.env[key];
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '{invalid';
@@ -34,7 +34,7 @@ test('readiness reports missing and invalid production configuration', async () 
       'FIREBASE_DATABASE_URL',
       'GITHUB_TOKEN',
       'GITHUB_REPOSITORY',
-      'OTP_DEV_API_KEY',
+      'NABDAOTP_API_TOKEN',
       'FIREBASE_SERVICE_ACCOUNT_JSON',
     ]);
   } finally {
@@ -57,7 +57,7 @@ test('readiness succeeds when required configuration is present', () => {
         '{"project_id":"test","client_email":"test@test.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\\nkey\\n-----END PRIVATE KEY-----"}',
       GITHUB_TOKEN: 'configured',
       GITHUB_REPOSITORY: 'owner/repo',
-      OTP_DEV_API_KEY: 'configured',
+      NABDAOTP_API_TOKEN: 'configured',
     }),
     [],
   );

@@ -68,7 +68,7 @@ API using the repository root `render.yaml`, then set these secret environment
 variables in the hosting service:
 
 - `GITHUB_TOKEN`: fine-grained token with `Contents: Read and write` for `zyrozyro98/SHEM_API`.
-- `OTP_DEV_API_KEY`: the API key generated in the [OTP.dev dashboard](https://dashboard.otp.dev/apis/keys).
+- `NABDAOTP_API_TOKEN`: the secret token for the Nabda OTP API.
 - `FIREBASE_SERVICE_ACCOUNT_JSON`: the Firebase Admin service-account JSON, stored as a secret environment variable.
 - `FIREBASE_DATABASE_URL`: the Firebase Realtime Database URL.
 
@@ -83,15 +83,17 @@ fields needed by clients to display the configured notice. It does not expose
 internal metadata or allow writes.
 
 Phone verification codes for signup, phone-number changes, and password resets
-are sent and verified through OTP.dev. Keep `OTP_DEV_API_KEY` only in the
+are sent and verified through Nabda OTP. Keep `NABDAOTP_API_TOKEN` only in the
 backend environment; never put it in Flutter build arguments or app code. The
-backend requests a provider-generated six-digit WhatsApp code using
-`POST https://api.otp.dev/v1/verifications`, then verifies the submitted code
-with `GET https://api.otp.dev/v1/verifications?code=...&phone=...`. The local
-challenge expires after five minutes, allows five attempts, and enforces a
-one-minute resend cooldown. A successful send request means OTP.dev accepted
-the verification request; check the provider dashboard by `message_id` if the
-user does not receive the WhatsApp message.
+backend sends the phone number to
+`POST https://api.nabdaotp.com/api/v1/messages/otp/send`; Nabda OTP generates
+the six-digit WhatsApp code. The submitted code is verified with
+`POST https://api.nabdaotp.com/api/v1/messages/otp/verify`, using the same
+phone and code. Requests use the raw secret token in the `Authorization`
+header, as required by the provider. The local challenge expires after five
+minutes, allows five attempts, and enforces a one-minute resend cooldown. A
+successful send response means the provider accepted the request, not
+necessarily that WhatsApp delivered the message.
 
 After deployment, use the HTTPS service URL on every device:
 
@@ -120,7 +122,7 @@ the API update so the app can establish a Firebase-authenticated session.
 Render uses `/health/ready` to avoid treating an API with missing production
 credentials as ready. Configure the `FIREBASE_SERVICE_ACCOUNT_JSON`,
 `FIREBASE_DATABASE_URL`, `GITHUB_TOKEN`, `GITHUB_REPOSITORY`,
-and `OTP_DEV_API_KEY` variables in Render before release.
+and `NABDAOTP_API_TOKEN` variables in Render before release.
 The local upload bypass is disabled when `NODE_ENV=production`.
 
 The Flutter Firebase database client now sends Realtime Database operations
