@@ -36,6 +36,13 @@ async function startAuthApp(dependencies = {}) {
   });
 }
 
+test('production auth dependencies wire the OTP.dev sender and challenge builder', () => {
+  const dependencies = authRouter.createFirebaseDependencies();
+
+  assert.equal(dependencies.sendOtpMessage, authRouter.sendWhatsAppOtp);
+  assert.equal(dependencies.buildOtpChallenge, authRouter.createOtpChallenge);
+});
+
 function hashPassword(password) {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
 }

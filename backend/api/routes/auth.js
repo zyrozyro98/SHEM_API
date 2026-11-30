@@ -495,6 +495,8 @@ function createFirebaseDependencies() {
         .update({ password_hash: passwordHash }),
     updateAuthPassword: (uid, password) =>
       getFirebaseAuth().updateUser(uid, { password }),
+    sendOtpMessage: sendWhatsAppOtp,
+    buildOtpChallenge: createOtpChallenge,
     storeOtpChallenge,
     updateOtpChallenge,
     markOtpDeliveryFailed,
@@ -519,10 +521,8 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       verified: otp === '123456',
       code: 'OTP_INVALID',
     }),
-    sendOtpMessage = async () => {},
-    buildOtpChallenge = () => ({
-      id: crypto.randomBytes(16).toString('hex'),
-    }),
+    sendOtpMessage = sendWhatsAppOtp,
+    buildOtpChallenge = createOtpChallenge,
     storePhoneChangeVerification = async () => {},
     syncVerifiedEmail = async () => {},
     updateGoogleLink = async () => {},
@@ -1061,6 +1061,7 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
 
 const router = createAuthRouter();
 router.createAuthRouter = createAuthRouter;
+router.createFirebaseDependencies = createFirebaseDependencies;
 router.sendWhatsAppOtp = sendWhatsAppOtp;
 router.verifyOtpWithOtpDev = verifyOtpWithOtpDev;
 router.createOtpChallenge = createOtpChallenge;
