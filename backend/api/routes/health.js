@@ -5,10 +5,7 @@ const requiredEnvironment = [
   'FIREBASE_SERVICE_ACCOUNT_JSON',
   'GITHUB_TOKEN',
   'GITHUB_REPOSITORY',
-  'SMART_IMESSAGE_API_URL',
-  'SMART_IMESSAGE_INSTANCE_NAME',
-  'SMART_IMESSAGE_API_TOKEN',
-  'OTP_HMAC_SECRET',
+  'OTP_DEV_API_KEY',
 ];
 
 function getMissingConfiguration(environment = process.env) {
@@ -38,25 +35,6 @@ function getMissingConfiguration(environment = process.env) {
       }
     } catch {
       missing.push('FIREBASE_SERVICE_ACCOUNT_JSON');
-    }
-  }
-
-  const otpHmacSecret = String(environment.OTP_HMAC_SECRET ?? '');
-  if (otpHmacSecret && otpHmacSecret.length < 32) {
-    missing.push('OTP_HMAC_SECRET');
-  }
-
-  const smartImessageUrl = String(
-    environment.SMART_IMESSAGE_API_URL ?? '',
-  ).trim();
-  if (smartImessageUrl) {
-    try {
-      const parsed = new URL(smartImessageUrl);
-      if (!['http:', 'https:'].includes(parsed.protocol)) {
-        missing.push('SMART_IMESSAGE_API_URL');
-      }
-    } catch {
-      missing.push('SMART_IMESSAGE_API_URL');
     }
   }
 

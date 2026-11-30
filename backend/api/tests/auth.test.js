@@ -21,7 +21,7 @@ async function startAuthApp(dependencies = {}) {
       code: 'OTP_INVALID',
     }),
     sendOtpMessage: async () => {},
-    buildOtpChallenge: (phoneKey) => ({ id: `${phoneKey}-test-challenge` }),
+    buildOtpChallenge: () => ({ id: 'test-challenge' }),
     syncVerifiedEmail: async () => {},
     updateGoogleLink: async () => {},
     findProfileByGoogleIdentity: async () => null,
@@ -40,62 +40,44 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
 }
 
-test('request-otp sends an OTP through the Smart iMessage text API', async () => {
+test('request-otp creates a provider-generated WhatsApp OTP with OTP.dev', async () => {
   const originalFetch = global.fetch;
-  const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-    'OTP_HMAC_SECRET',
-  ].map((key) => [key, process.env[key]]));
-
-  let sentUrl;
-  let sentPayload = null;
-  let sentAuthorization;
-  let statusUrl;
-  let statusAuthorization;
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  let requestUrl;
+  let requestPayload;
+  let requestApiKey;
   let savedChallenge;
+  let updatedChallenge;
 
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
       return originalFetch(url, options);
     }
-    if (options.method === 'POST') {
-      sentUrl = String(url);
-      sentPayload = JSON.parse(options.body);
-      sentAuthorization = options.headers.Authorization;
-      return new Response(JSON.stringify({
-        sent: true,
-        message: 'ok',
-        id: 42,
-      }), {
-        status: 202,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    statusUrl = String(url);
-    statusAuthorization = options.headers.Authorization;
+    requestUrl = String(url);
+    requestPayload = JSON.parse(options.body);
+    requestApiKey = options.headers['X-OTP-Key'];
     return new Response(JSON.stringify({
-      id: 42,
-      status: 'delivered',
-      ack: 'device',
+      account_id: 'account-1',
+      message_id: 'message-42',
+      phone: '967771234567',
+      create_date: '2026-11-30 10:00:00',
+      expire_date: '2026-11-30 12:00:00',
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   };
 
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
-  process.env.OTP_HMAC_SECRET = 'test-secret-with-more-than-thirty-two-characters';
+  process.env.OTP_DEV_API_KEY = 'test-otp-dev-key';
 
   const server = await startAuthApp({
     sendOtpMessage: authRouter.sendWhatsAppOtp,
-    buildOtpChallenge: authRouter.createOtpChallenge,
+    buildOtpChallenge: () => authRouter.createOtpChallenge(),
     storeOtpChallenge: async (_phoneKey, challenge) => {
       savedChallenge = challenge;
+    },
+    updateOtpChallenge: async (phoneKey, challengeId, delivery) => {
+      updatedChallenge = { phoneKey, challengeId, delivery };
     },
   });
   const { port } = server.address();
@@ -110,33 +92,30 @@ test('request-otp sends an OTP through the Smart iMessage text API', async () =>
     const json = await response.json();
     assert.equal(response.status, 200);
     assert.equal(json.success, true);
-    assert.match(json.message, /تم إرسال/i);
-    const url = new URL(sentUrl);
-    assert.equal(url.pathname, '/api/v1/messages/text');
-    assert.equal(url.searchParams.get('instance_name'), 'demo-instance');
-    assert.equal(new URL(statusUrl).pathname, '/api/v1/messages/42');
-    const sentOtp = sentPayload.body.match(/هو (\d{6})\./)?.[1];
-    assert.ok(sentOtp);
-    assert.equal(sentPayload.to, '967771234567');
-    assert.equal(
-      sentPayload.body,
-      `رمز التحقق الخاص بك من SHEM هو ${sentOtp}. صالح لمدة 5 دقائق.`,
-    );
-    assert.equal(sentAuthorization, 'Bearer demo-token');
-    assert.equal(statusAuthorization, 'Bearer demo-token');
-    assert.equal(json.otp, undefined);
+    assert.match(json.message, /طلب إرسال/i);
+    const url = new URL(requestUrl);
+    assert.equal(url.pathname, '/v1/verifications');
+    assert.deepEqual(requestPayload, {
+      data: {
+        channel: 'whatsapp',
+        phone: '967771234567',
+        code_length: 6,
+      },
+    });
+    assert.equal(requestApiKey, 'test-otp-dev-key');
     assert.equal(savedChallenge.status, 'pending');
-    assert.equal(savedChallenge.otp_hash, crypto
-      .createHmac('sha256', process.env.OTP_HMAC_SECRET)
-      .update(`967771234567:${savedChallenge.salt}:${sentOtp}`)
-      .digest('hex'));
+    assert.equal(savedChallenge.otp_hash, undefined);
+    assert.equal(savedChallenge.salt, undefined);
+    assert.deepEqual(updatedChallenge, {
+      phoneKey: '967771234567',
+      challengeId: savedChallenge.id,
+      delivery: { id: 'message-42', accountId: 'account-1' },
+    });
   } finally {
     server.close();
     global.fetch = originalFetch;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
   }
 });
 
@@ -197,7 +176,7 @@ test('signup OTP requests reject an existing profile before contacting the servi
   }
 });
 
-test('verify-otp checks the locally stored code for the normalized phone', async () => {
+test('verify-otp delegates the normalized phone and code to the verifier', async () => {
   let tokenRequest;
   let verifiedChallenge;
   const server = await startAuthApp({
@@ -923,13 +902,13 @@ test('session sync rejects an auth-index mapping without a verified profile link
   }
 });
 
-test('verify-otp rejects a locally invalid code', async () => {
+test('verify-otp rejects a code the verifier marks invalid', async () => {
   const originalFetch = global.fetch;
   global.fetch = async (url, options) => {
     if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('OTP verification must not call the messaging API');
+    throw new Error('The injected verifier must not call OTP.dev');
   };
   const server = await startAuthApp({
     verifyOtpChallenge: async () => ({ verified: false, code: 'OTP_INVALID' }),
@@ -954,18 +933,12 @@ test('verify-otp rejects a locally invalid code', async () => {
   }
 });
 
-test('request-otp reports Smart iMessage authorization failures', async () => {
+test('request-otp reports OTP.dev authorization failures', async () => {
   const originalFetch = global.fetch;
-  const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-  ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
       return originalFetch(url, options);
     }
     return new Response(JSON.stringify({ message: 'Unauthorized' }), {
@@ -989,41 +962,24 @@ test('request-otp reports Smart iMessage authorization failures', async () => {
     const json = await response.json();
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_AUTH_FAILED');
+    assert.equal(json.error_code, 'OTP_DEV_AUTH_FAILED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
   }
 });
 
-test('request-otp rejects a message the service marks as undeliverable', async () => {
+test('request-otp rejects OTP.dev responses without a verification ID', async () => {
   const originalFetch = global.fetch;
-  const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-  ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
       return originalFetch(url, options);
     }
-    if (options.method === 'POST') {
-      return new Response(JSON.stringify({ sent: true, id: 43 }), {
-        status: 202,
-      });
-    }
-    return new Response(JSON.stringify({
-      id: 43,
-      status: 'unsent',
-      ack: 'failed',
-    }), {
+    return new Response(JSON.stringify({}), {
       status: 200,
     });
   };
@@ -1047,54 +1003,34 @@ test('request-otp rejects a message the service marks as undeliverable', async (
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_DELIVERY_FAILED');
-    assert.match(json.error, /تعذر تسليم الرسالة/);
+    assert.equal(json.error_code, 'OTP_DEV_INVALID_RESPONSE');
     assert.equal(invalidatedChallenge.phoneKey, '967771234567');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
   }
 });
 
-test('request-otp does not treat server acknowledgement as device delivery', async () => {
+test('request-otp reports OTP.dev rate limits and invalidates the challenge', async () => {
   const originalFetch = global.fetch;
-  const originalSetTimeout = global.setTimeout;
-  const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-  ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
-  global.setTimeout = (callback) => originalSetTimeout(callback, 0);
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
       return originalFetch(url, options);
     }
-    if (options.method === 'POST') {
-      return new Response(JSON.stringify({ sent: true, id: 44 }), {
-        status: 202,
-      });
-    }
-    return new Response(JSON.stringify({
-      id: 44,
-      status: 'delivered',
-      ack: 'server',
-    }), {
-      status: 200,
+    return new Response(JSON.stringify({ message: 'Rate limited' }), {
+      status: 429,
     });
   };
 
-  let invalidatedChallenge = false;
+  let invalidatedChallenge;
   const server = await startAuthApp({
     sendOtpMessage: authRouter.sendWhatsAppOtp,
-    markOtpDeliveryFailed: async () => {
-      invalidatedChallenge = true;
+    markOtpDeliveryFailed: async (phoneKey, challengeId) => {
+      invalidatedChallenge = { phoneKey, challengeId };
     },
   });
   const { port } = server.address();
@@ -1107,39 +1043,29 @@ test('request-otp does not treat server acknowledgement as device delivery', asy
     });
     const json = await response.json();
 
-    assert.equal(response.status, 504);
+    assert.equal(response.status, 429);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_DELIVERY_PENDING');
-    assert.equal(json.provider_delivery_status, 'delivered');
-    assert.equal(json.provider_delivery_ack, 'server');
-    assert.equal(invalidatedChallenge, false);
+    assert.equal(json.error_code, 'OTP_DEV_RATE_LIMITED');
+    assert.equal(invalidatedChallenge.phoneKey, '967771234567');
+    assert.ok(invalidatedChallenge.challengeId);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    global.setTimeout = originalSetTimeout;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
   }
 });
 
-test('request-otp reports when the configured WhatsApp instance is missing', async () => {
+test('request-otp reports when OTP.dev rejects the request', async () => {
   const originalFetch = global.fetch;
-  const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-  ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'missing-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
       return originalFetch(url, options);
     }
-    return new Response(JSON.stringify({ message: 'Instance not found' }), {
-      status: 404,
+    return new Response(JSON.stringify({ message: 'Invalid phone' }), {
+      status: 400,
       headers: { 'Content-Type': 'application/json' },
     });
   };
@@ -1159,31 +1085,25 @@ test('request-otp reports when the configured WhatsApp instance is missing', asy
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_INSTANCE_NOT_FOUND');
-    assert.match(json.error, /SMART_IMESSAGE_INSTANCE_NAME/);
+    assert.equal(json.error_code, 'OTP_DEV_HTTP_400');
+    assert.match(json.error, /رفضت خدمة OTP\.dev/);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
   }
 });
 
-test('request-otp reports missing Smart iMessage credentials without sending', async () => {
+test('request-otp reports a missing OTP.dev key without sending', async () => {
   const originalFetch = global.fetch;
-  const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-  ].map((key) => [key, process.env[key]]));
-  for (const key of Object.keys(originalEnvironment)) delete process.env[key];
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  delete process.env.OTP_DEV_API_KEY;
   global.fetch = async (url, options) => {
     if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('Fetch must not be called without Smart iMessage config');
+    throw new Error('Fetch must not be called without an OTP.dev API key');
   };
 
   const server = await startAuthApp({
@@ -1201,32 +1121,24 @@ test('request-otp reports missing Smart iMessage credentials without sending', a
 
     assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_NOT_CONFIGURED');
+    assert.equal(json.error_code, 'OTP_DEV_NOT_CONFIGURED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
   }
 });
 
-test('request-otp rejects a non-JSON successful Smart iMessage response', async () => {
+test('request-otp rejects a non-JSON OTP.dev success response', async () => {
   const originalFetch = global.fetch;
-  const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-  ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
       return originalFetch(url, options);
     }
-    return new Response('message sent', { status: 202 });
+    return new Response('verification created', { status: 200 });
   };
 
   const server = await startAuthApp({
@@ -1244,13 +1156,86 @@ test('request-otp rejects a non-JSON successful Smart iMessage response', async 
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_INVALID_RESPONSE');
+    assert.equal(json.error_code, 'OTP_DEV_INVALID_RESPONSE');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
+  }
+});
+
+test('verifyOtpWithOtpDev requires a matching phone and verification message ID', async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  let requestUrl;
+  let requestApiKey;
+  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  global.fetch = async (url, options) => {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
+      return originalFetch(url, options);
     }
+    requestUrl = String(url);
+    requestApiKey = options.headers['X-OTP-Key'];
+    return new Response(JSON.stringify({
+      data: [
+        { message_id: 'old-message', phone: '967771234567' },
+        { message_id: 'message-42', phone: '967771234568' },
+        { message_id: 'message-42', phone: '967771234567' },
+      ],
+      pagination: { number: 1, size: 3, total: 3 },
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const verified = await authRouter.verifyOtpWithOtpDev(
+      '967771234567',
+      '123456',
+      'message-42',
+    );
+    const url = new URL(requestUrl);
+    assert.equal(url.pathname, '/v1/verifications');
+    assert.equal(url.searchParams.get('code'), '123456');
+    assert.equal(url.searchParams.get('phone'), '967771234567');
+    assert.equal(requestApiKey, 'demo-otp-dev-key');
+    assert.equal(verified, true);
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
+  }
+});
+
+test('verifyOtpWithOtpDev treats an empty result as an invalid code', async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  process.env.OTP_DEV_API_KEY = 'demo-otp-dev-key';
+  global.fetch = async (url, options) => {
+    if (!String(url).startsWith('https://api.otp.dev/')) {
+      return originalFetch(url, options);
+    }
+    return new Response(JSON.stringify({
+      data: [],
+      pagination: { number: 1, size: 1, total: 0 },
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const verified = await authRouter.verifyOtpWithOtpDev(
+      '967771234567',
+      '123456',
+      'message-42',
+    );
+    assert.equal(verified, false);
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
   }
 });

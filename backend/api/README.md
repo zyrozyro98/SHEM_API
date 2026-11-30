@@ -68,10 +68,7 @@ API using the repository root `render.yaml`, then set these secret environment
 variables in the hosting service:
 
 - `GITHUB_TOKEN`: fine-grained token with `Contents: Read and write` for `zyrozyro98/SHEM_API`.
-- `SMART_IMESSAGE_API_URL`: the Smart iMessage API base URL, including `/api/v1`.
-- `SMART_IMESSAGE_INSTANCE_NAME`: the WhatsApp instance name from the service.
-- `SMART_IMESSAGE_API_TOKEN`: the bearer token generated in the service dashboard.
-- `OTP_HMAC_SECRET`: a private random secret of at least 32 characters, used to hash short-lived OTPs in Firebase. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
+- `OTP_DEV_API_KEY`: the API key generated in the [OTP.dev dashboard](https://dashboard.otp.dev/apis/keys).
 - `FIREBASE_SERVICE_ACCOUNT_JSON`: the Firebase Admin service-account JSON, stored as a secret environment variable.
 - `FIREBASE_DATABASE_URL`: the Firebase Realtime Database URL.
 
@@ -86,17 +83,15 @@ fields needed by clients to display the configured notice. It does not expose
 internal metadata or allow writes.
 
 Phone verification codes for signup, phone-number changes, and password resets
-are sent through Smart iMessage. Keep its URL, instance name, bearer token, and
-the OTP HMAC secret only in the backend environment; never put them in Flutter
-build arguments or app code. The backend generates a six-digit code, stores
-only its HMAC in Firebase for five minutes, and sends it with
-`POST /api/v1/messages/text?instance_name=...` using the bearer token. It then
-checks `GET /api/v1/messages/{id}` and reports success only after the provider
-confirms delivery to the recipient device (`delivered` with a `device`/`read`
-acknowledgment, or `read`), rather than treating a queued/server acknowledgment
-as delivered. Submitted codes are checked once on the backend, with a
-five-attempt limit and a one-minute resend cooldown; the messaging API does not
-provide an OTP verify endpoint.
+are sent and verified through OTP.dev. Keep `OTP_DEV_API_KEY` only in the
+backend environment; never put it in Flutter build arguments or app code. The
+backend requests a provider-generated six-digit WhatsApp code using
+`POST https://api.otp.dev/v1/verifications`, then verifies the submitted code
+with `GET https://api.otp.dev/v1/verifications?code=...&phone=...`. The local
+challenge expires after five minutes, allows five attempts, and enforces a
+one-minute resend cooldown. A successful send request means OTP.dev accepted
+the verification request; check the provider dashboard by `message_id` if the
+user does not receive the WhatsApp message.
 
 After deployment, use the HTTPS service URL on every device:
 
@@ -125,9 +120,7 @@ the API update so the app can establish a Firebase-authenticated session.
 Render uses `/health/ready` to avoid treating an API with missing production
 credentials as ready. Configure the `FIREBASE_SERVICE_ACCOUNT_JSON`,
 `FIREBASE_DATABASE_URL`, `GITHUB_TOKEN`, `GITHUB_REPOSITORY`,
-`SMART_IMESSAGE_API_URL`, `SMART_IMESSAGE_INSTANCE_NAME`,
-`SMART_IMESSAGE_API_TOKEN`, and `OTP_HMAC_SECRET` variables in Render before
-release.
+and `OTP_DEV_API_KEY` variables in Render before release.
 The local upload bypass is disabled when `NODE_ENV=production`.
 
 The Flutter Firebase database client now sends Realtime Database operations
