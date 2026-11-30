@@ -978,6 +978,33 @@ test('request-otp reports OTP.dev authorization failures', async () => {
   }
 });
 
+test('OTP.dev transport failures log a safe network code', async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.OTP_DEV_API_KEY;
+  process.env.OTP_DEV_API_KEY = 'test-otp-dev-key';
+  global.fetch = async () => {
+    const error = new TypeError('fetch failed');
+    error.cause = { code: 'ENOTFOUND' };
+    throw error;
+  };
+
+  try {
+    await assert.rejects(
+      authRouter.sendWhatsAppOtp('+967771234567'),
+      (error) => {
+        assert.equal(error.code, 'OTP_DEV_REQUEST_FAILED');
+        assert.match(error.message, /ENOTFOUND/);
+        assert.equal(error.message.includes('test-otp-dev-key'), false);
+        return true;
+      },
+    );
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.OTP_DEV_API_KEY;
+    else process.env.OTP_DEV_API_KEY = originalApiKey;
+  }
+});
+
 test('request-otp rejects OTP.dev responses without a verification ID', async () => {
   const originalFetch = global.fetch;
   const originalApiKey = process.env.OTP_DEV_API_KEY;

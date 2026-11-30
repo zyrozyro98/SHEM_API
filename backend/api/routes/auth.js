@@ -72,9 +72,12 @@ const requestOtpDev = async (url, options, operation) => {
       },
       signal: AbortSignal.timeout(15000),
     });
-  } catch {
+  } catch (error) {
+    const transportCode = String(
+      error?.cause?.code ?? error?.code ?? error?.name ?? 'unknown',
+    ).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50);
     throw new OtpVerificationError(
-      `OTP.dev ${operation} request failed`,
+      `OTP.dev ${operation} request failed (${transportCode || 'unknown'})`,
       'OTP_DEV_REQUEST_FAILED',
       502,
     );
