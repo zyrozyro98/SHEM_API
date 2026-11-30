@@ -246,8 +246,15 @@ function createFirebaseDependencies() {
     }
     const verifiedWithProvider = await verifyOtpWithNabdaOtp(phoneKey, otp);
     let resultCode;
+    let transactionObservation = { calls: 0 };
     const result = await reference.transaction(
       (current) => {
+        transactionObservation = {
+          calls: transactionObservation.calls + 1,
+          challenge_present: Boolean(current),
+          challenge_matches: Boolean(current && current.id === challenge.id),
+          challenge_status: current?.status ?? null,
+        };
         if (!current) {
           resultCode = 'OTP_NOT_REQUESTED';
           return;
@@ -294,6 +301,14 @@ function createFirebaseDependencies() {
       undefined,
       false,
     );
+    console.info('OTP challenge verification transaction completed', {
+      phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
+      challenge_id: challenge.id,
+      provider_verified: verifiedWithProvider,
+      transaction_committed: result.committed,
+      ...transactionObservation,
+      result_code: resultCode ?? null,
+    });
     if (result.committed && resultCode === 'verified') {
       return { verified: true };
     }
