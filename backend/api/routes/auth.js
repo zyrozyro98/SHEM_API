@@ -117,7 +117,6 @@ const createNabdaOtpHttpError = (response, operation) => {
 const createOtpChallenge = (now = Date.now()) => ({
   id: crypto.randomBytes(16).toString('hex'),
   status: 'pending',
-  provider_accepted: false,
   attempts: 0,
   created_at_ms: now,
   expires_at_ms: now + OTP_LIFETIME_MS,
@@ -174,47 +173,6 @@ function createFirebaseDependencies() {
       );
     }
   };
-  const updateOtpChallenge = async (phoneKey, challengeId) => {
-    const reference = otpChallengeReference(phoneKey);
-    const snapshot = await reference.once('value');
-    const currentChallenge = snapshot.val();
-    if (
-      !currentChallenge ||
-      currentChallenge.id !== challengeId ||
-      currentChallenge.status !== 'pending'
-    ) {
-      throw new OtpVerificationError(
-        'Could not associate the Nabda OTP verification with its challenge',
-        'OTP_CHALLENGE_UPDATE_FAILED',
-        503,
-      );
-    }
-
-    const result = await reference.transaction(
-      (current) => {
-        if (
-          !current ||
-          current.id !== challengeId ||
-          current.status !== 'pending'
-        ) {
-          return;
-        }
-        return {
-          ...current,
-          provider_accepted: true,
-        };
-      },
-      undefined,
-      false,
-    );
-    if (!result.committed) {
-      throw new OtpVerificationError(
-        'Could not associate the Nabda OTP verification with its challenge',
-        'OTP_CHALLENGE_UPDATE_FAILED',
-        503,
-      );
-    }
-  };
   const markOtpDeliveryFailed = async (phoneKey, challengeId) => {
     await otpChallengeReference(phoneKey).transaction(
       (current) => {
@@ -222,7 +180,6 @@ function createFirebaseDependencies() {
         return {
           ...current,
           status: 'delivery_failed',
-          provider_accepted: false,
         };
       },
       undefined,
@@ -260,10 +217,6 @@ function createFirebaseDependencies() {
     if (Number(challenge.attempts ?? 0) >= OTP_MAX_ATTEMPTS) {
       return { verified: false, code: 'OTP_ATTEMPTS_EXHAUSTED' };
     }
-    if (challenge.provider_accepted !== true) {
-      return { verified: false, code: 'OTP_INVALID' };
-    }
-
     const verifiedWithProvider = await verifyOtpWithNabdaOtp(phoneKey, otp);
     let resultCode;
     const result = await reference.transaction(
@@ -293,7 +246,7 @@ function createFirebaseDependencies() {
           };
         }
 
-        if (verifiedWithProvider && current.provider_accepted === true) {
+        if (verifiedWithProvider) {
           resultCode = 'verified';
           return {
             ...current,
@@ -457,7 +410,6 @@ function createFirebaseDependencies() {
     sendOtpMessage: sendWhatsAppOtp,
     buildOtpChallenge: createOtpChallenge,
     storeOtpChallenge,
-    updateOtpChallenge,
     markOtpDeliveryFailed,
     verifyOtpChallenge,
   };
@@ -474,7 +426,6 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     findProfileByGoogleIdentity = async () => null,
     syncAuthIndex,
     storeOtpChallenge = async () => {},
-    updateOtpChallenge = async () => {},
     markOtpDeliveryFailed = async () => {},
     verifyOtpChallenge = async (_phoneKey, otp) => ({
       verified: otp === '123456',
@@ -581,7 +532,6 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       try {
         await sendOtpMessage(phone);
         console.info('Nabda OTP WhatsApp send accepted');
-        await updateOtpChallenge(phoneKey, challenge.id);
       } catch (error) {
         try {
           await markOtpDeliveryFailed(phoneKey, challenge.id);
@@ -619,8 +569,6 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         error_code: code,
         error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? 'خدمة المصادقة غير مُهيأة على الخادم.'
-          : code === 'OTP_CHALLENGE_UPDATE_FAILED'
-            ? 'قبلت خدمة Nabda OTP طلب الإرسال لكن تعذر حفظ التحقق محليًا. افحص رسائل واتساب قبل طلب رمز آخر.'
           : code === 'NABDAOTP_NOT_CONFIGURED'
             ? 'رمز خدمة Nabda OTP غير مُهيأ على الخادم.'
             : code === 'NABDAOTP_AUTH_FAILED'

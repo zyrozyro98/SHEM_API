@@ -54,7 +54,7 @@ test('request-otp sends a six-digit WhatsApp OTP through Nabda OTP', async () =>
   let requestPayload;
   let requestAuthorization;
   let savedChallenge;
-  let updatedChallenge;
+  let postSendWriteAttempted = false;
 
   global.fetch = async (url, options) => {
     if (!String(url).startsWith('https://api.nabdaotp.com/')) {
@@ -74,8 +74,9 @@ test('request-otp sends a six-digit WhatsApp OTP through Nabda OTP', async () =>
     storeOtpChallenge: async (_phoneKey, challenge) => {
       savedChallenge = challenge;
     },
-    updateOtpChallenge: async (phoneKey, challengeId) => {
-      updatedChallenge = { phoneKey, challengeId };
+    updateOtpChallenge: async () => {
+      postSendWriteAttempted = true;
+      throw new Error('A post-send Firebase write is not required');
     },
   });
   const { port } = server.address();
@@ -96,13 +97,10 @@ test('request-otp sends a six-digit WhatsApp OTP through Nabda OTP', async () =>
     assert.deepEqual(requestPayload, { phone: '967771234567' });
     assert.equal(requestAuthorization, 'test-nabda-otp-token');
     assert.equal(savedChallenge.status, 'pending');
-    assert.equal(savedChallenge.provider_accepted, false);
+    assert.equal(savedChallenge.provider_accepted, undefined);
     assert.equal(savedChallenge.otp_hash, undefined);
     assert.equal(savedChallenge.salt, undefined);
-    assert.deepEqual(updatedChallenge, {
-      phoneKey: '967771234567',
-      challengeId: savedChallenge.id,
-    });
+    assert.equal(postSendWriteAttempted, false);
   } finally {
     server.close();
     global.fetch = originalFetch;
@@ -1028,40 +1026,6 @@ test('request-otp reports a suspended Nabda OTP instance', async () => {
     global.fetch = originalFetch;
     if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
     else process.env.NABDAOTP_API_TOKEN = originalApiToken;
-  }
-});
-
-test('request-otp reports accepted delivery if challenge persistence fails', async () => {
-  let invalidatedChallenge;
-  const server = await startAuthApp({
-    sendOtpMessage: async () => {},
-    updateOtpChallenge: async () => {
-      throw new authRouter.OtpVerificationError(
-        'Could not associate Nabda OTP verification',
-        'OTP_CHALLENGE_UPDATE_FAILED',
-        503,
-      );
-    },
-    markOtpDeliveryFailed: async (phoneKey, challengeId) => {
-      invalidatedChallenge = { phoneKey, challengeId };
-    },
-  });
-  const { port } = server.address();
-
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/auth/request-otp`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: '0771234567' }),
-    });
-    const json = await response.json();
-
-    assert.equal(response.status, 503);
-    assert.equal(json.error_code, 'OTP_CHALLENGE_UPDATE_FAILED');
-    assert.match(json.error, /قبلت خدمة Nabda OTP/);
-    assert.equal(invalidatedChallenge.phoneKey, '967771234567');
-  } finally {
-    server.close();
   }
 });
 
