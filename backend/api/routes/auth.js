@@ -10,13 +10,8 @@ const {
   passwordMatches,
 } = require('../services/auth_utils');
 
-const OTP_LIFETIME_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
-const NABDAOTP_SEND_URL =
-  'https://api.nabdaotp.com/api/v1/messages/otp/send';
-const NABDAOTP_VERIFY_URL =
-  'https://api.nabdaotp.com/api/v1/messages/otp/verify';
 const googleOAuthClient = new OAuth2Client();
 
 class OtpVerificationError extends Error {
@@ -50,20 +45,20 @@ const normalizePhone = (value = '') => {
   return `+967${withoutCountry}`;
 };
 
-const getNabdaOtpApiToken = () => {
-  const apiToken = String(process.env.NABDAOTP_API_TOKEN ?? '').trim();
-  if (!apiToken) {
+const getWevlixApiKey = () => {
+  const apiKey = String(process.env.WEVLIX_API_KEY ?? '').trim();
+  if (!apiKey) {
     throw new OtpVerificationError(
-      'Nabda OTP API token is not configured',
-      'NABDAOTP_NOT_CONFIGURED',
+      'Wevlix API key is not configured',
+      'WEVLIX_NOT_CONFIGURED',
       503,
     );
   }
-  return apiToken;
+  return apiKey;
 };
 
 const getOtpPhoneFingerprint = (phoneKey) => {
-  const key = String(process.env.NABDAOTP_API_TOKEN ?? '').trim();
+  const key = String(process.env.WEVLIX_API_KEY ?? '').trim();
   if (!key) return 'unavailable';
   return crypto
     .createHmac('sha256', key)
@@ -72,15 +67,41 @@ const getOtpPhoneFingerprint = (phoneKey) => {
     .slice(0, 12);
 };
 
-const requestNabdaOtp = async (url, payload, operation) => {
-  const apiToken = getNabdaOtpApiToken();
+const getWevlixBaseUrl = () => {
+  const baseUrl = String(process.env.WEVLIX_BASE_URL ?? '').trim();
+  if (!baseUrl) {
+    throw new OtpVerificationError(
+      'Wevlix base URL is not configured',
+      'WEVLIX_NOT_CONFIGURED',
+      503,
+    );
+  }
   try {
-    return await fetch(url, {
+    const url = new URL(baseUrl);
+    if (url.protocol !== 'https:' || url.pathname !== '/' ||
+        url.search || url.hash) {
+      throw new Error('Invalid Wevlix base URL');
+    }
+    return url.origin;
+  } catch {
+    throw new OtpVerificationError(
+      'Wevlix base URL must be an HTTPS origin',
+      'WEVLIX_CONFIG_INVALID',
+      503,
+    );
+  }
+};
+
+const requestWevlixOtp = async (path, payload, operation) => {
+  const apiKey = getWevlixApiKey();
+  const baseUrl = getWevlixBaseUrl();
+  try {
+    return await fetch(`${baseUrl}${path}`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        Authorization: apiToken,
+        'X-API-Key': apiKey,
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15000),
@@ -99,30 +120,103 @@ const requestNabdaOtp = async (url, payload, operation) => {
       .replace(/[^a-zA-Z0-9_-]/g, '')
       .slice(0, 50);
     throw new OtpVerificationError(
-      `Nabda OTP ${operation} request failed (${transportCode || 'unknown'})`,
-      'NABDAOTP_REQUEST_FAILED',
+      `Wevlix OTP ${operation} request failed (${transportCode || 'unknown'})`,
+      'WEVLIX_REQUEST_FAILED',
       502,
     );
   }
 };
 
-const createNabdaOtpHttpError = (response, operation) => {
+const createWevlixOtpHttpError = (response, operation) => {
   const code = response.status === 401
-    ? 'NABDAOTP_AUTH_FAILED'
+    ? 'WEVLIX_AUTH_FAILED'
     : response.status === 403
-      ? 'NABDAOTP_INSTANCE_SUSPENDED'
+      ? 'WEVLIX_FORBIDDEN'
       : response.status === 429
-        ? 'NABDAOTP_RATE_LIMITED'
-        : `NABDAOTP_HTTP_${response.status}`;
+        ? 'WEVLIX_RATE_LIMITED'
+        : `WEVLIX_HTTP_${response.status}`;
   const statusCode = response.status === 429
     ? 429
     : response.status === 403
       ? 503
+      : response.status === 401
+        ? 503
       : 502;
   return new OtpVerificationError(
-    `Nabda OTP ${operation} request failed with status ${response.status}`,
+    `Wevlix OTP ${operation} request failed with status ${response.status}`,
     code,
     statusCode,
+  );
+};
+
+const parseWevlixResponse = async (response, operation) => {
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new OtpVerificationError(
+      `Wevlix OTP ${operation} response was not valid JSON`,
+      'WEVLIX_INVALID_RESPONSE',
+      502,
+    );
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      body.success === false) {
+    throw new OtpVerificationError(
+      `Wevlix OTP ${operation} response was unsuccessful`,
+      'WEVLIX_REJECTED',
+      502,
+    );
+  }
+  return body.data && typeof body.data === 'object'
+    ? body.data
+    : body;
+};
+
+const sendWevlixOtp = async (phone, clientMessageId) => {
+  const response = await requestWevlixOtp(
+    '/v1/otp/send',
+    {
+      to: normalizePhone(phone),
+      clientMessageId,
+    },
+    'send',
+  );
+  if (!response.ok) {
+    throw createWevlixOtpHttpError(response, 'send');
+  }
+  const data = await parseWevlixResponse(response, 'send');
+  const messageId = String(data.messageId ?? '').trim();
+  if (!messageId) {
+    throw new OtpVerificationError(
+      'Wevlix OTP send response did not include a message ID',
+      'WEVLIX_INVALID_RESPONSE',
+      502,
+    );
+  }
+  return {
+    messageId,
+    status: String(data.status ?? 'accepted'),
+  };
+};
+
+const verifyOtpWithWevlix = async (messageId, code) => {
+  const response = await requestWevlixOtp(
+    '/v1/otp/verify',
+    { messageId, code },
+    'verify',
+  );
+  if (response.status === 400) return false;
+  if (!response.ok) {
+    throw createWevlixOtpHttpError(response, 'verify');
+  }
+  const data = await parseWevlixResponse(response, 'verify');
+  if (data.verified === true) return true;
+  if (data.verified === false) return false;
+  throw new OtpVerificationError(
+    'Wevlix OTP verification response did not include a verification result',
+    'WEVLIX_INVALID_RESPONSE',
+    502,
   );
 };
 
@@ -131,38 +225,12 @@ const createOtpChallenge = (now = Date.now()) => ({
   status: 'pending',
   attempts: 0,
   created_at_ms: now,
-  expires_at_ms: now + OTP_LIFETIME_MS,
   cooldown_until_ms: now + OTP_RESEND_COOLDOWN_MS,
 });
 
-const sendWhatsAppOtp = async (phone) => {
-  const normalizedPhone = String(phone).replace(/\D/g, '');
-  const response = await requestNabdaOtp(
-    NABDAOTP_SEND_URL,
-    { phone: normalizedPhone },
-    'send',
-  );
-  if (!response.ok) {
-    throw createNabdaOtpHttpError(response, 'send');
-  }
-};
-
-const verifyOtpWithNabdaOtp = async (phoneKey, otp) => {
-  const response = await requestNabdaOtp(
-    NABDAOTP_VERIFY_URL,
-    { phone: phoneKey, code: otp },
-    'verify',
-  );
-  if (response.status === 400) return false;
-  if (!response.ok) {
-    throw createNabdaOtpHttpError(response, 'verify');
-  }
-  return true;
-};
-
 function createFirebaseDependencies({
   getOtpDatabase = getFirebaseDatabase,
-  verifyOtp = verifyOtpWithNabdaOtp,
+  verifyOtp = verifyOtpWithWevlix,
 } = {}) {
   const otpChallengeReference = (phoneKey) =>
     getOtpDatabase().ref(`auth_otp_challenges/${phoneKey}`);
@@ -195,12 +263,39 @@ function createFirebaseDependencies({
       challenge_id: challenge.id,
     });
   };
-  const markOtpDeliveryFailed = async (phoneKey, challengeId) => {
+  const storeOtpMessageId = async (phoneKey, challenge, messageId) => {
+    const result = await otpChallengeReference(phoneKey).transaction(
+      (current) => {
+        const currentChallenge = current ?? challenge;
+        if (
+          currentChallenge.id !== challenge.id ||
+          currentChallenge.status !== 'pending'
+        ) {
+          return;
+        }
+        return {
+          ...currentChallenge,
+          provider_message_id: messageId,
+        };
+      },
+      undefined,
+      false,
+    );
+    if (!result.committed) {
+      throw new OtpVerificationError(
+        'The Wevlix message ID could not be saved to the OTP challenge',
+        'OTP_MESSAGE_ID_STORE_FAILED',
+        503,
+      );
+    }
+  };
+  const markOtpDeliveryFailed = async (phoneKey, challenge) => {
     await otpChallengeReference(phoneKey).transaction(
       (current) => {
-        if (!current || current.id !== challengeId) return;
+        const currentChallenge = current ?? challenge;
+        if (currentChallenge.id !== challenge.id) return;
         return {
-          ...current,
+          ...currentChallenge,
           status: 'delivery_failed',
         };
       },
@@ -233,21 +328,14 @@ function createFirebaseDependencies({
             : 'OTP_INVALID',
       };
     }
-    if (Number(challenge.expires_at_ms) <= Date.now()) {
-      await reference.transaction(
-        (current) => current && current.id === challenge.id &&
-            current.status === 'pending'
-          ? { ...current, status: 'expired' }
-          : undefined,
-        undefined,
-        false,
-      );
-      return { verified: false, code: 'OTP_EXPIRED' };
-    }
     if (Number(challenge.attempts ?? 0) >= OTP_MAX_ATTEMPTS) {
       return { verified: false, code: 'OTP_ATTEMPTS_EXHAUSTED' };
     }
-    const verifiedWithProvider = await verifyOtp(phoneKey, otp);
+    const messageId = String(challenge.provider_message_id ?? '').trim();
+    if (!messageId) {
+      return { verified: false, code: 'OTP_MESSAGE_ID_MISSING' };
+    }
+    const verifiedWithProvider = await verifyOtp(messageId, otp);
     let resultCode;
     let transactionObservation = { calls: 0 };
     const result = await reference.transaction(
@@ -273,21 +361,12 @@ function createFirebaseDependencies({
               : 'OTP_INVALID';
           return;
         }
-        const now = Date.now();
-        if (Number(currentChallenge.expires_at_ms) <= now) {
-          resultCode = 'OTP_EXPIRED';
-          return {
-            ...currentChallenge,
-            status: 'expired',
-          };
-        }
-
         if (verifiedWithProvider) {
           resultCode = 'verified';
           return {
             ...currentChallenge,
             status: 'verified',
-            verified_at_ms: now,
+            verified_at_ms: Date.now(),
           };
         }
 
@@ -481,9 +560,10 @@ function createFirebaseDependencies({
         .update({ password_hash: passwordHash }),
     updateAuthPassword: (uid, password) =>
       getFirebaseAuth().updateUser(uid, { password }),
-    sendOtpMessage: sendWhatsAppOtp,
+    sendOtpMessage: sendWevlixOtp,
     buildOtpChallenge: createOtpChallenge,
     storeOtpChallenge,
+    storeOtpMessageId,
     markOtpDeliveryFailed,
     verifyOtpChallenge,
   };
@@ -506,12 +586,13 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
     findGoogleAuthUserByEmail = async () => null,
     syncAuthIndex,
     storeOtpChallenge = async () => {},
+    storeOtpMessageId = async () => {},
     markOtpDeliveryFailed = async () => {},
     verifyOtpChallenge = async (_phoneKey, otp) => ({
       verified: otp === '123456',
       code: 'OTP_INVALID',
     }),
-    sendOtpMessage = sendWhatsAppOtp,
+    sendOtpMessage = sendWevlixOtp,
     buildOtpChallenge = createOtpChallenge,
     storePhoneChangeVerification = async () => {},
     syncVerifiedEmail = async () => {},
@@ -676,26 +757,41 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
 
       const challenge = buildOtpChallenge();
       await storeOtpChallenge(phoneKey, challenge);
+      let sendResult;
       try {
-        await sendOtpMessage(phone);
-        console.info('Nabda OTP WhatsApp send accepted', {
-          phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
-          challenge_id: challenge.id,
-        });
+        sendResult = await sendOtpMessage(phone, challenge.id);
+        if (!String(sendResult?.messageId ?? '').trim()) {
+          throw new OtpVerificationError(
+            'Wevlix OTP send response did not include a message ID',
+            'WEVLIX_INVALID_RESPONSE',
+            502,
+          );
+        }
       } catch (error) {
         try {
-          await markOtpDeliveryFailed(phoneKey, challenge.id);
+          await markOtpDeliveryFailed(phoneKey, challenge);
         } catch (cleanupError) {
           console.error(
-            'Failed to invalidate unsuccessful Nabda OTP challenge:',
+            'Failed to invalidate unsuccessful Wevlix OTP challenge:',
             cleanupError.message,
           );
         }
         throw error;
       }
+      await storeOtpMessageId(
+        phoneKey,
+        challenge,
+        String(sendResult.messageId).trim(),
+      );
+      console.info('Wevlix OTP request accepted', {
+        phone_fingerprint: getOtpPhoneFingerprint(phoneKey),
+        challenge_id: challenge.id,
+        message_id: String(sendResult.messageId).trim(),
+        status: sendResult.status ?? 'accepted',
+      });
       return res.json({
         success: true,
-        message: 'تم طلب إرسال رمز التحقق عبر واتساب.',
+        message: 'تم قبول طلب إرسال رمز التحقق عبر واتساب.',
         phone,
       });
     } catch (error) {
@@ -719,17 +815,19 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         error_code: code,
         error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
           ? 'خدمة المصادقة غير مُهيأة على الخادم.'
-          : code === 'NABDAOTP_NOT_CONFIGURED'
-            ? 'رمز خدمة Nabda OTP غير مُهيأ على الخادم.'
-            : code === 'NABDAOTP_AUTH_FAILED'
-              ? 'رمز خدمة Nabda OTP غير صالح. تحقق من إعدادات الخادم.'
-              : code === 'NABDAOTP_INSTANCE_SUSPENDED'
-                ? 'حساب خدمة Nabda OTP موقوف.'
-              : code === 'NABDAOTP_RATE_LIMITED' ||
+          : code === 'WEVLIX_NOT_CONFIGURED'
+            ? 'إعدادات خدمة Wevlix غير مكتملة على الخادم.'
+            : code === 'WEVLIX_CONFIG_INVALID'
+              ? 'عنوان خدمة Wevlix غير صالح على الخادم.'
+            : code === 'WEVLIX_AUTH_FAILED'
+              ? 'مفتاح Wevlix غير صالح. تحقق من إعداداته.'
+              : code === 'WEVLIX_FORBIDDEN'
+                ? 'مفتاح Wevlix لا يملك صلاحية الإرسال أو أن المشروع غير جاهز.'
+              : code === 'WEVLIX_RATE_LIMITED' ||
                   code === 'OTP_RATE_LIMITED'
                 ? 'تم طلب رمز تحقق مؤخرًا. انتظر قليلًا ثم حاول مرة أخرى.'
-                : code === 'NABDAOTP_HTTP_400'
-                  ? 'رفضت خدمة Nabda OTP رقم الهاتف أو طلب الإرسال.'
+                : code === 'WEVLIX_HTTP_400'
+                  ? 'رفضت خدمة Wevlix رقم الهاتف أو طلب الإرسال.'
             : 'تعذر إرسال رمز التحقق عبر واتساب. حاول مرة أخرى لاحقًا.',
       });
     }
@@ -894,16 +992,20 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
           error_code: code,
           error: code === 'FIREBASE_ADMIN_NOT_CONFIGURED'
             ? 'خدمة المصادقة غير مُهيأة على الخادم.'
-            : code === 'NABDAOTP_NOT_CONFIGURED'
-              ? 'رمز خدمة Nabda OTP غير مُهيأ على الخادم.'
-              : code === 'NABDAOTP_AUTH_FAILED'
-                ? 'رمز خدمة Nabda OTP غير صالح. تحقق من إعدادات الخادم.'
-                : code === 'NABDAOTP_INSTANCE_SUSPENDED'
-                  ? 'حساب خدمة Nabda OTP موقوف.'
-              : code === 'NABDAOTP_RATE_LIMITED'
+            : code === 'WEVLIX_NOT_CONFIGURED'
+              ? 'إعدادات خدمة Wevlix غير مكتملة على الخادم.'
+              : code === 'WEVLIX_CONFIG_INVALID'
+                ? 'عنوان خدمة Wevlix غير صالح على الخادم.'
+                : code === 'WEVLIX_AUTH_FAILED'
+                  ? 'مفتاح Wevlix غير صالح. تحقق من إعداداته.'
+                  : code === 'WEVLIX_FORBIDDEN'
+                    ? 'مفتاح Wevlix لا يملك صلاحية التحقق أو أن المشروع غير جاهز.'
+              : code === 'WEVLIX_RATE_LIMITED'
                   ? 'تم تجاوز حد طلبات التحقق. حاول مرة أخرى لاحقًا.'
             : code === 'OTP_SESSION_FAILED'
               ? 'تعذر تهيئة جلسة الحساب بعد التحقق.'
+              : code === 'OTP_MESSAGE_ID_MISSING'
+                ? 'لم يكتمل تسجيل طلب رمز التحقق. اطلب رمزًا جديدًا.'
               : code === 'OTP_NOT_REQUESTED'
                 ? 'لم يتم طلب رمز تحقق لهذا الرقم أو انتهت صلاحيته.'
                 : code === 'OTP_ATTEMPTS_EXHAUSTED'
@@ -1116,8 +1218,8 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
 const router = createAuthRouter();
 router.createAuthRouter = createAuthRouter;
 router.createFirebaseDependencies = createFirebaseDependencies;
-router.sendWhatsAppOtp = sendWhatsAppOtp;
-router.verifyOtpWithNabdaOtp = verifyOtpWithNabdaOtp;
+router.sendWevlixOtp = sendWevlixOtp;
+router.verifyOtpWithWevlix = verifyOtpWithWevlix;
 router.createOtpChallenge = createOtpChallenge;
 router.OtpVerificationError = OtpVerificationError;
 module.exports = router;

@@ -5,7 +5,8 @@ const requiredEnvironment = [
   'FIREBASE_SERVICE_ACCOUNT_JSON',
   'GITHUB_TOKEN',
   'GITHUB_REPOSITORY',
-  'NABDAOTP_API_TOKEN',
+  'WEVLIX_API_KEY',
+  'WEVLIX_BASE_URL',
 ];
 
 function getMissingConfiguration(environment = process.env) {

@@ -68,7 +68,8 @@ API using the repository root `render.yaml`, then set these secret environment
 variables in the hosting service:
 
 - `GITHUB_TOKEN`: fine-grained token with `Contents: Read and write` for `zyrozyro98/SHEM_API`.
-- `NABDAOTP_API_TOKEN`: the secret token for the Nabda OTP API.
+- `WEVLIX_API_KEY`: a project API key with `otp:send` and `otp:verify` scopes.
+- `WEVLIX_BASE_URL`: `https://api.wevlix.com` for live keys or `https://api-dev.wevlix.com` for development keys.
 - `FIREBASE_SERVICE_ACCOUNT_JSON`: the Firebase Admin service-account JSON, stored as a secret environment variable.
 - `FIREBASE_DATABASE_URL`: the Firebase Realtime Database URL.
 
@@ -83,17 +84,16 @@ fields needed by clients to display the configured notice. It does not expose
 internal metadata or allow writes.
 
 Phone verification codes for signup, phone-number changes, and password resets
-are sent and verified through Nabda OTP. Keep `NABDAOTP_API_TOKEN` only in the
-backend environment; never put it in Flutter build arguments or app code. The
-backend sends the phone number to
-`POST https://api.nabdaotp.com/api/v1/messages/otp/send`; Nabda OTP generates
-the six-digit WhatsApp code. The submitted code is verified with
-`POST https://api.nabdaotp.com/api/v1/messages/otp/verify`, using the same
-phone and code. Requests use the raw secret token in the `Authorization`
-header, as required by the provider. The local challenge expires after five
-minutes, allows five attempts, and enforces a one-minute resend cooldown. A
-successful send response means the provider accepted the request, not
-necessarily that WhatsApp delivered the message.
+are sent and verified through Wevlix. Keep `WEVLIX_API_KEY` only in the backend
+environment; never put it in Flutter build arguments or app code. The backend
+sends the E.164 phone number and a unique client message ID to
+`POST /v1/otp/send`; Wevlix generates the six-digit code. The backend stores
+the returned `messageId` with the local challenge, then verifies the submitted
+code using `POST /v1/otp/verify`. The local challenge allows five attempts and
+enforces a one-minute resend cooldown; Wevlix controls code expiry. A successful
+send response means the request was accepted or queued, not necessarily that
+WhatsApp delivered the message. Live sending requires an accessible approved
+authentication template and a ready Wevlix WhatsApp connection.
 
 After deployment, use the HTTPS service URL on every device:
 
@@ -122,7 +122,7 @@ the API update so the app can establish a Firebase-authenticated session.
 Render uses `/health/ready` to avoid treating an API with missing production
 credentials as ready. Configure the `FIREBASE_SERVICE_ACCOUNT_JSON`,
 `FIREBASE_DATABASE_URL`, `GITHUB_TOKEN`, `GITHUB_REPOSITORY`,
-and `NABDAOTP_API_TOKEN` variables in Render before release.
+`WEVLIX_API_KEY`, and `WEVLIX_BASE_URL` variables in Render before release.
 The local upload bypass is disabled when `NODE_ENV=production`.
 
 The Flutter Firebase database client now sends Realtime Database operations

@@ -20,7 +20,11 @@ async function startAuthApp(dependencies = {}) {
       verified: otp === '123456',
       code: 'OTP_INVALID',
     }),
-    sendOtpMessage: async () => {},
+    sendOtpMessage: async () => ({
+      messageId: 'test-wevlix-message',
+      status: 'queued',
+    }),
+    storeOtpMessageId: async () => {},
     buildOtpChallenge: () => ({ id: 'test-challenge' }),
     syncVerifiedEmail: async () => {},
     updateGoogleLink: async () => {},
@@ -43,15 +47,55 @@ async function startAuthApp(dependencies = {}) {
   });
 }
 
-test('production auth dependencies wire the Nabda OTP sender and challenge builder', () => {
+test('production auth dependencies wire the Wevlix OTP sender and challenge builder', () => {
   const dependencies = authRouter.createFirebaseDependencies();
 
-  assert.equal(dependencies.sendOtpMessage, authRouter.sendWhatsAppOtp);
+  assert.equal(dependencies.sendOtpMessage, authRouter.sendWevlixOtp);
   assert.equal(dependencies.buildOtpChallenge, authRouter.createOtpChallenge);
   assert.equal(typeof dependencies.storeOtpChallenge, 'function');
+  assert.equal(typeof dependencies.storeOtpMessageId, 'function');
   assert.equal(typeof dependencies.verifyOtpChallenge, 'function');
   assert.equal(typeof dependencies.verifyGoogleIdentityToken, 'function');
   assert.equal(typeof dependencies.findGoogleAuthUserByEmail, 'function');
+});
+
+test('message ID persistence uses the challenge snapshot when transaction cache is empty', async () => {
+  const challenge = {
+    id: 'existing-challenge',
+    status: 'pending',
+    attempts: 0,
+    cooldown_until_ms: Date.now() + 60_000,
+  };
+  let storedChallenge = challenge;
+  const database = {
+    ref: (path) => {
+      assert.equal(path, 'auth_otp_challenges/967771234567');
+      return {
+        transaction: async (update) => {
+          assert.ok(update(null));
+          const serverUpdate = update(storedChallenge);
+          assert.ok(serverUpdate);
+          storedChallenge = serverUpdate;
+          return {
+            committed: true,
+            snapshot: { val: () => storedChallenge },
+          };
+        },
+      };
+    },
+  };
+  const dependencies = authRouter.createFirebaseDependencies({
+    getOtpDatabase: () => database,
+    verifyOtp: async () => true,
+  });
+
+  await dependencies.storeOtpMessageId(
+    '967771234567',
+    challenge,
+    'wevlix-message-id',
+  );
+
+  assert.equal(storedChallenge.provider_message_id, 'wevlix-message-id');
 });
 
 test('OTP verification falls back to the read challenge when transaction cache is empty', async () => {
@@ -59,7 +103,7 @@ test('OTP verification falls back to the read challenge when transaction cache i
     id: 'existing-challenge',
     status: 'pending',
     attempts: 0,
-    expires_at_ms: Date.now() + 60_000,
+    provider_message_id: 'wevlix-message-id',
   };
   let storedChallenge = challenge;
   let transactionCalls = 0;
@@ -84,7 +128,11 @@ test('OTP verification falls back to the read challenge when transaction cache i
   };
   const dependencies = authRouter.createFirebaseDependencies({
     getOtpDatabase: () => database,
-    verifyOtp: async () => true,
+    verifyOtp: async (messageId, code) => {
+      assert.equal(messageId, 'wevlix-message-id');
+      assert.equal(code, '123456');
+      return true;
+    },
   });
 
   const result = await dependencies.verifyOtpChallenge(
@@ -102,7 +150,7 @@ test('OTP transaction fallback does not overwrite a newer challenge', async () =
     id: 'original-challenge',
     status: 'pending',
     attempts: 0,
-    expires_at_ms: Date.now() + 60_000,
+    provider_message_id: 'old-wevlix-message-id',
   };
   const newerChallenge = {
     ...originalChallenge,
@@ -237,36 +285,44 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
 }
 
-test('request-otp sends a six-digit WhatsApp OTP through Nabda OTP', async () => {
+test('request-otp sends a generated OTP through Wevlix and stores its message ID', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
   let requestUrl;
   let requestPayload;
-  let requestAuthorization;
+  let requestApiKey;
   let savedChallenge;
-  let postSendWriteAttempted = false;
+  let storedMessageId;
 
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     requestUrl = String(url);
     requestPayload = JSON.parse(options.body);
-    requestAuthorization = options.headers.Authorization;
-    return new Response(null, { status: 200 });
+    requestApiKey = options.headers['X-API-Key'];
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: { messageId: 'wevlix-message-123', status: 'queued' },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
   };
 
-  process.env.NABDAOTP_API_TOKEN = 'test-nabda-otp-token';
+  process.env.WEVLIX_API_KEY = 'test-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
     buildOtpChallenge: () => authRouter.createOtpChallenge(),
     storeOtpChallenge: async (_phoneKey, challenge) => {
       savedChallenge = challenge;
     },
-    updateOtpChallenge: async () => {
-      postSendWriteAttempted = true;
-      throw new Error('A post-send Firebase write is not required');
+    storeOtpMessageId: async (_phoneKey, challenge, messageId) => {
+      challenge.provider_message_id = messageId;
+      storedMessageId = messageId;
     },
   });
   const { port } = server.address();
@@ -283,19 +339,25 @@ test('request-otp sends a six-digit WhatsApp OTP through Nabda OTP', async () =>
     assert.equal(json.success, true);
     assert.match(json.message, /طلب إرسال/i);
     const url = new URL(requestUrl);
-    assert.equal(url.pathname, '/api/v1/messages/otp/send');
-    assert.deepEqual(requestPayload, { phone: '967771234567' });
-    assert.equal(requestAuthorization, 'test-nabda-otp-token');
+    assert.equal(url.pathname, '/v1/otp/send');
+    assert.deepEqual(requestPayload, {
+      to: '+967771234567',
+      clientMessageId: savedChallenge.id,
+    });
+    assert.equal(requestApiKey, 'test-wevlix-api-key');
     assert.equal(savedChallenge.status, 'pending');
-    assert.equal(savedChallenge.provider_accepted, undefined);
+    assert.equal(savedChallenge.provider_message_id, 'wevlix-message-123');
+    assert.equal(storedMessageId, 'wevlix-message-123');
+    assert.equal(Object.prototype.hasOwnProperty.call(requestPayload, 'code'), false);
     assert.equal(savedChallenge.otp_hash, undefined);
     assert.equal(savedChallenge.salt, undefined);
-    assert.equal(postSendWriteAttempted, false);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
@@ -304,6 +366,7 @@ test('request-otp accepts a full international Yemeni phone number', async () =>
   const server = await startAuthApp({
     sendOtpMessage: async (phone) => {
       sentPhone = phone;
+      return { messageId: 'international-phone-message' };
     },
   });
   const { port } = server.address();
@@ -1088,7 +1151,7 @@ test('verify-otp rejects a code the verifier marks invalid', async () => {
     if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('The injected verifier must not call Nabda OTP');
+    throw new Error('The injected verifier must not call Wevlix');
   };
   const server = await startAuthApp({
     verifyOtpChallenge: async () => ({ verified: false, code: 'OTP_INVALID' }),
@@ -1113,20 +1176,22 @@ test('verify-otp rejects a code the verifier marks invalid', async () => {
   }
 });
 
-test('request-otp reports Nabda OTP authorization failures', async () => {
+test('request-otp reports Wevlix API key authorization failures', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
-  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+  process.env.WEVLIX_API_KEY = 'demo-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
-    assert.equal(options.headers.Authorization, 'demo-nabda-otp-token');
+    assert.equal(options.headers['X-API-Key'], 'demo-wevlix-api-key');
     return new Response(null, { status: 401 });
   };
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
   });
   const { port } = server.address();
 
@@ -1138,21 +1203,25 @@ test('request-otp reports Nabda OTP authorization failures', async () => {
     });
 
     const json = await response.json();
-    assert.equal(response.status, 502);
+    assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'NABDAOTP_AUTH_FAILED');
+    assert.equal(json.error_code, 'WEVLIX_AUTH_FAILED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
-test('Nabda OTP transport failures expose safe nested network codes', async () => {
+test('Wevlix transport failures expose safe nested network codes', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
-  process.env.NABDAOTP_API_TOKEN = 'test-nabda-otp-token';
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+  process.env.WEVLIX_API_KEY = 'test-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async () => {
     const error = new TypeError('fetch failed');
     error.cause = {
@@ -1163,28 +1232,32 @@ test('Nabda OTP transport failures expose safe nested network codes', async () =
 
   try {
     await assert.rejects(
-      authRouter.sendWhatsAppOtp('+967771234567'),
+      authRouter.sendWevlixOtp('+967771234567', 'attempt-123'),
       (error) => {
-        assert.equal(error.code, 'NABDAOTP_REQUEST_FAILED');
+        assert.equal(error.code, 'WEVLIX_REQUEST_FAILED');
         assert.match(error.message, /ETIMEDOUT/);
         assert.match(error.message, /ENETUNREACH/);
-        assert.equal(error.message.includes('test-nabda-otp-token'), false);
+        assert.equal(error.message.includes('test-wevlix-api-key'), false);
         return true;
       },
     );
   } finally {
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
-test('request-otp reports a suspended Nabda OTP instance', async () => {
+test('request-otp reports when the Wevlix project is not ready', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
-  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+  process.env.WEVLIX_API_KEY = 'demo-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     return new Response(null, { status: 403 });
@@ -1192,9 +1265,9 @@ test('request-otp reports a suspended Nabda OTP instance', async () => {
 
   let invalidatedChallenge;
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
-    markOtpDeliveryFailed: async (phoneKey, challengeId) => {
-      invalidatedChallenge = { phoneKey, challengeId };
+    sendOtpMessage: authRouter.sendWevlixOtp,
+    markOtpDeliveryFailed: async (phoneKey, challenge) => {
+      invalidatedChallenge = { phoneKey, challenge };
     },
   });
   const { port } = server.address();
@@ -1209,22 +1282,27 @@ test('request-otp reports a suspended Nabda OTP instance', async () => {
 
     assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'NABDAOTP_INSTANCE_SUSPENDED');
+    assert.equal(json.error_code, 'WEVLIX_FORBIDDEN');
     assert.equal(invalidatedChallenge.phoneKey, '967771234567');
+    assert.ok(invalidatedChallenge.challenge.id);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
-test('request-otp reports Nabda OTP rate limits and invalidates the challenge', async () => {
+test('request-otp reports Wevlix rate limits and invalidates the challenge', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
-  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+  process.env.WEVLIX_API_KEY = 'demo-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     return new Response(null, { status: 429 });
@@ -1232,9 +1310,9 @@ test('request-otp reports Nabda OTP rate limits and invalidates the challenge', 
 
   let invalidatedChallenge;
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
-    markOtpDeliveryFailed: async (phoneKey, challengeId) => {
-      invalidatedChallenge = { phoneKey, challengeId };
+    sendOtpMessage: authRouter.sendWevlixOtp,
+    markOtpDeliveryFailed: async (phoneKey, challenge) => {
+      invalidatedChallenge = { phoneKey, challenge };
     },
   });
   const { port } = server.address();
@@ -1249,30 +1327,34 @@ test('request-otp reports Nabda OTP rate limits and invalidates the challenge', 
 
     assert.equal(response.status, 429);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'NABDAOTP_RATE_LIMITED');
+    assert.equal(json.error_code, 'WEVLIX_RATE_LIMITED');
     assert.equal(invalidatedChallenge.phoneKey, '967771234567');
-    assert.ok(invalidatedChallenge.challengeId);
+    assert.ok(invalidatedChallenge.challenge.id);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
-test('request-otp reports when Nabda OTP rejects the request', async () => {
+test('request-otp reports when Wevlix rejects the send payload', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
-  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+  process.env.WEVLIX_API_KEY = 'demo-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     return new Response(null, { status: 400 });
   };
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
   });
   const { port } = server.address();
 
@@ -1286,29 +1368,33 @@ test('request-otp reports when Nabda OTP rejects the request', async () => {
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'NABDAOTP_HTTP_400');
-    assert.match(json.error, /رفضت خدمة Nabda OTP/);
+    assert.equal(json.error_code, 'WEVLIX_HTTP_400');
+    assert.match(json.error, /رفضت خدمة Wevlix/);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
-test('request-otp reports a missing Nabda OTP token without sending', async () => {
+test('request-otp reports a missing Wevlix API key without sending', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
-  delete process.env.NABDAOTP_API_TOKEN;
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+  delete process.env.WEVLIX_API_KEY;
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
     if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('Fetch must not be called without a Nabda OTP token');
+    throw new Error('Fetch must not be called without a Wevlix API key');
   };
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
   });
   const { port } = server.address();
 
@@ -1322,74 +1408,90 @@ test('request-otp reports a missing Nabda OTP token without sending', async () =
 
     assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'NABDAOTP_NOT_CONFIGURED');
+    assert.equal(json.error_code, 'WEVLIX_NOT_CONFIGURED');
   } finally {
     server.close();
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
-test('verify-otp sends phone and code to Nabda OTP', async () => {
+test('verify-otp sends Wevlix message ID and code', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
   let requestUrl;
   let requestPayload;
-  let requestAuthorization;
+  let requestApiKey;
   let requestMethod;
-  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
+  process.env.WEVLIX_API_KEY = 'demo-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     requestUrl = String(url);
     requestPayload = JSON.parse(options.body);
-    requestAuthorization = options.headers.Authorization;
+    requestApiKey = options.headers['X-API-Key'];
     requestMethod = options.method;
-    return new Response(null, { status: 200 });
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: { verified: true, messageId: 'wevlix-message-123' },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
   };
 
   try {
-    const verified = await authRouter.verifyOtpWithNabdaOtp(
-      '967771234567',
+    const verified = await authRouter.verifyOtpWithWevlix(
+      'wevlix-message-123',
       '123456',
     );
-    assert.equal(requestUrl, 'https://api.nabdaotp.com/api/v1/messages/otp/verify');
+    assert.equal(requestUrl, 'https://api.wevlix.com/v1/otp/verify');
     assert.equal(requestMethod, 'POST');
     assert.deepEqual(requestPayload, {
-      phone: '967771234567',
+      messageId: 'wevlix-message-123',
       code: '123456',
     });
-    assert.equal(requestAuthorization, 'demo-nabda-otp-token');
+    assert.equal(requestApiKey, 'demo-wevlix-api-key');
     assert.equal(verified, true);
   } finally {
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
 
-test('verify-otp treats Nabda OTP 400 as an invalid or expired code', async () => {
+test('verify-otp treats Wevlix HTTP 400 as an invalid or expired code', async () => {
   const originalFetch = global.fetch;
-  const originalApiToken = process.env.NABDAOTP_API_TOKEN;
-  process.env.NABDAOTP_API_TOKEN = 'demo-nabda-otp-token';
+  const originalApiKey = process.env.WEVLIX_API_KEY;
+  const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+  process.env.WEVLIX_API_KEY = 'demo-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://api.nabdaotp.com/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     return new Response(null, { status: 400 });
   };
 
   try {
-    const verified = await authRouter.verifyOtpWithNabdaOtp(
-      '967771234567',
+    const verified = await authRouter.verifyOtpWithWevlix(
+      'wevlix-message-123',
       '123456',
     );
     assert.equal(verified, false);
   } finally {
     global.fetch = originalFetch;
-    if (originalApiToken === undefined) delete process.env.NABDAOTP_API_TOKEN;
-    else process.env.NABDAOTP_API_TOKEN = originalApiToken;
+    if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+    else process.env.WEVLIX_API_KEY = originalApiKey;
+    if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+    else process.env.WEVLIX_BASE_URL = originalBaseUrl;
   }
 });
