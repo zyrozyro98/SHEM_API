@@ -4,6 +4,7 @@ const {
   buildProductImageUpdates,
   collectLegacyImageSources,
   decodeLegacyImageSource,
+  migrateProductImageBatch,
 } = require('../scripts/migrate_product_images');
 
 const legacyPng =
@@ -63,3 +64,54 @@ test('legacy image migration reports unsupported inline images and oversized dat
       (error) => error.code === 'LEGACY_IMAGE_TOO_LARGE',
     );
   });
+
+test('legacy image migration scans safely and updates products by batch', async () => {
+  const product = { image_url: legacyPng };
+  const products = { product_1: product };
+  const productRef = {
+    transaction: async (update) => {
+      const next = update(products.product_1);
+      if (!next) return { committed: false };
+      products.product_1 = next;
+      return { committed: true };
+    },
+  };
+  const productsRef = {
+    orderByKey: () => productsRef,
+    startAt: () => productsRef,
+    limitToFirst: () => productsRef,
+    once: async () => ({ val: () => products }),
+    child: () => productRef,
+  };
+  const database = { ref: () => productsRef };
+  let uploadCount = 0;
+
+  const preview = await migrateProductImageBatch({
+    cursor: null,
+    dryRun: true,
+    database,
+    uploadImage: async () => {
+      uploadCount++;
+      return 'https://example.test/legacy.png';
+    },
+  });
+  assert.equal(preview.scanned_products, 1);
+  assert.equal(preview.legacy_images_found, 1);
+  assert.equal(preview.done, true);
+  assert.equal(products.product_1.image_url, legacyPng);
+  assert.equal(uploadCount, 0);
+
+  const repaired = await migrateProductImageBatch({
+    cursor: null,
+    dryRun: false,
+    database,
+    github: {},
+    uploadImage: async () => {
+      uploadCount++;
+      return 'https://example.test/legacy.png';
+    },
+  });
+  assert.equal(repaired.migrated_products, 1);
+  assert.equal(products.product_1.image_url, 'https://example.test/legacy.png');
+  assert.equal(uploadCount, 1);
+});

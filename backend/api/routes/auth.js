@@ -180,6 +180,7 @@ const sendWevlixOtp = async (phone, clientMessageId) => {
     {
       to: normalizePhone(phone),
       clientMessageId,
+      locale: 'ar',
     },
     'send',
   );

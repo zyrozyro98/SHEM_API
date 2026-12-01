@@ -110,6 +110,7 @@ async function startDatabaseApp({
   authUidOnTransactionAbort,
   updateMerchantSearchReferences = async () => [],
   restoreMerchantSearchReferences = async () => {},
+  runProductImageMigrationBatch = async () => ({}),
 } = {}) {
   const store = createDatabase(initial, {
     abortFirstTransaction,
@@ -119,6 +120,7 @@ async function startDatabaseApp({
   app.use(express.json());
   app.use('/database', createDatabaseRouter({
     database: () => store,
+    runProductImageMigrationBatch,
     updateMerchantSearchReferences,
     restoreMerchantSearchReferences,
     verifyIdToken: async (token) => {
@@ -199,6 +201,25 @@ async function changePhoneRequest(server, {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ phone }),
+    },
+  );
+  return { status: response.status, body: await response.json() };
+}
+
+async function productImageMaintenanceRequest(server, {
+  token = 'admin-token',
+  body = { dry_run: true },
+} = {}) {
+  const response = await fetch(
+    `http://127.0.0.1:${server.address().port}` +
+      '/database/maintenance/product-images',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
     },
   );
   return { status: response.status, body: await response.json() };
@@ -3035,6 +3056,80 @@ test('payment proof submission updates the proof and order atomically', async ()
     }
   }
 });
+
+test('product image maintenance is admin-only and validates batch requests',
+  async () => {
+    let migrationArguments;
+    const { server } = await startDatabaseApp({
+      initial: {
+        auth_index: {
+          'admin-uid': { profile_id: 'admin-profile' },
+          'customer-uid': { profile_id: 'customer-profile' },
+        },
+        profiles: {
+          'admin-profile': {
+            id: 'admin-profile',
+            auth_uid: 'admin-uid',
+            role: 'admin',
+          },
+          'customer-profile': {
+            id: 'customer-profile',
+            auth_uid: 'customer-uid',
+            role: 'customer',
+          },
+        },
+      },
+      users: {
+        'admin-token': {
+          uid: 'admin-uid',
+          profile_id: 'admin-profile',
+          role: 'admin',
+        },
+        'customer-token': {
+          uid: 'customer-uid',
+          profile_id: 'customer-profile',
+          role: 'customer',
+        },
+      },
+      runProductImageMigrationBatch: async (options) => {
+        migrationArguments = options;
+        return {
+          dry_run: options.dryRun,
+          scanned_products: 10,
+          legacy_images_found: 2,
+          migrated_products: 0,
+          failures: 0,
+          failed_products: [],
+          next_cursor: 'product-10',
+          done: false,
+        };
+      },
+    });
+
+    try {
+      const preview = await productImageMaintenanceRequest(server, {
+        body: { dry_run: true, cursor: 'product-0' },
+      });
+      assert.equal(preview.status, 200);
+      assert.equal(preview.body.success, true);
+      assert.equal(preview.body.legacy_images_found, 2);
+      assert.equal(migrationArguments.cursor, 'product-0');
+      assert.equal(migrationArguments.dryRun, true);
+
+      const forbidden = await productImageMaintenanceRequest(server, {
+        token: 'customer-token',
+      });
+      assert.equal(forbidden.status, 403);
+
+      const invalid = await productImageMaintenanceRequest(server, {
+        body: { dry_run: 'false' },
+      });
+      assert.equal(invalid.status, 400);
+    } finally {
+      await closeServer(server);
+    }
+  },
+);
 
 test('payment proof submission rejects untrusted images and orders', async () => {
   const initial = checkoutDatabase();

@@ -4,6 +4,9 @@ const {
   getFirebaseAuth,
   getFirebaseDatabase,
 } = require('../services/firebase_admin');
+const {
+  migrateProductImageBatch,
+} = require('../scripts/migrate_product_images');
 const { getVisiblePromotions } = require('./promotions');
 
 async function updateMerchantSearchRecords(oldProfileId, newProfileId) {
@@ -2124,6 +2127,7 @@ async function buildCheckoutOrder({ db, caller, body }) {
 function createDatabaseRouter({
   database = getFirebaseDatabase,
   verifyIdToken = (token) => getFirebaseAuth().verifyIdToken(token),
+  runProductImageMigrationBatch = migrateProductImageBatch,
   updateMerchantSearchReferences = updateMerchantSearchRecords,
   restoreMerchantSearchReferences = restoreMerchantSearchRecords,
 } = {}) {
@@ -2241,6 +2245,52 @@ function createDatabaseRouter({
           token.firebase.identities['google.com'].length > 0),
     };
   }
+
+  router.post('/maintenance/product-images', async (req, res) => {
+    let caller;
+    try {
+      caller = await getCaller(req);
+    } catch (error) {
+      console.error('Product image maintenance authentication failed:',
+        error.code ?? 'unknown');
+      return res.status(401).json({ error_code: 'invalid_authentication' });
+    }
+    if (!caller) {
+      return res.status(401).json({
+        error_code: 'authentication_required',
+      });
+    }
+    if (caller.role !== 'admin') {
+      return res.status(403).json({ error_code: 'admin_only' });
+    }
+
+    const dryRun = req.body?.dry_run;
+    const rawCursor = req.body?.cursor;
+    if (typeof dryRun !== 'boolean' ||
+        (rawCursor != null &&
+          (typeof rawCursor !== 'string' || rawCursor.length > 768))) {
+      return res.status(400).json({ error_code: 'invalid_migration_request' });
+    }
+
+    try {
+      const batch = await runProductImageMigrationBatch({
+        cursor: rawCursor || null,
+        dryRun,
+        database: database(),
+      });
+      return res.json({ success: true, ...batch });
+    } catch (error) {
+      console.error('Product image maintenance batch failed:',
+        error.code ?? 'unknown');
+      const unavailable = error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED' ||
+        error.code === 'IMAGE_MIGRATION_NOT_CONFIGURED';
+      return res.status(unavailable ? 503 : 500).json({
+        error_code: unavailable
+          ? 'product_image_maintenance_unavailable'
+          : 'product_image_maintenance_failed',
+      });
+    }
+  });
 
   router.post('/phone-change', async (req, res) => {
     let caller;

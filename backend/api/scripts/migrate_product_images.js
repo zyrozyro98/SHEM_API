@@ -187,9 +187,11 @@ function githubConfiguration() {
   const repository = process.env.GITHUB_REPOSITORY?.trim() || '';
   const [owner, name] = repository.split('/');
   if (!process.env.GITHUB_TOKEN || !owner || !name || repository.split('/').length !== 2) {
-    throw new Error(
+    const error = new Error(
       'GITHUB_TOKEN and GITHUB_REPOSITORY (owner/repository) are required',
     );
+    error.code = 'IMAGE_MIGRATION_NOT_CONFIGURED';
+    throw error;
   }
   return {
     token: process.env.GITHUB_TOKEN,
@@ -255,79 +257,115 @@ async function uploadLegacyImage(image, config) {
   return githubRawUrl(config, path);
 }
 
-async function migrateProductImages({ dryRun = false } = {}) {
-  const database = getFirebaseDatabase();
-  const github = dryRun ? null : githubConfiguration();
+async function migrateProductImageBatch({
+  cursor = null,
+  dryRun = false,
+  database = getFirebaseDatabase(),
+  github = dryRun ? null : githubConfiguration(),
+  uploadImage = uploadLegacyImage,
+} = {}) {
   const productsRef = database.ref('products');
+  let scanned = 0;
+  let legacyImages = 0;
+  let migratedProducts = 0;
+  let failures = 0;
+  const failedProducts = [];
+  let query = productsRef.orderByKey();
+  if (cursor) query = query.startAt(cursor);
+  const snapshot = await query
+    .limitToFirst(pageSize + (cursor ? 1 : 0))
+    .once('value');
+  const entries = Object.entries(snapshot.val() || {})
+    .filter(([productId]) => !cursor || productId !== cursor);
+
+  for (const [productId, product] of entries) {
+    scanned++;
+    let sources;
+    try {
+      sources = collectLegacyImageSources(product);
+    } catch (error) {
+      failures++;
+      failedProducts.push({
+        product_id: productId,
+        error_code: error.code || 'legacy_image_invalid',
+      });
+      continue;
+    }
+    if (!sources.length) continue;
+    legacyImages += sources.length;
+    if (dryRun) continue;
+
+    try {
+      const urlsBySource = new Map();
+      const uploadedByDigest = new Map();
+      for (const source of sources) {
+        const image = decodeLegacyImageSource(source);
+        const digest = crypto.createHash('sha256')
+          .update(image.bytes)
+          .digest('hex');
+        let url = uploadedByDigest.get(digest);
+        if (!url) {
+          url = await uploadImage(image, github);
+          uploadedByDigest.set(digest, url);
+        }
+        urlsBySource.set(source, url);
+      }
+
+      const result = await productsRef.child(productId).transaction(
+        (current) => {
+          if (!current || typeof current !== 'object') return;
+          const updates = buildProductImageUpdates(current, urlsBySource);
+          if (!Object.keys(updates).length) return;
+          return { ...current, ...updates };
+        },
+      );
+      if (result.committed) migratedProducts++;
+    } catch (error) {
+      failures++;
+      failedProducts.push({
+        product_id: productId,
+        error_code: error.code || 'image_migration_failed',
+      });
+    }
+  }
+
+  const nextCursor = entries.length
+    ? entries[entries.length - 1][0]
+    : null;
+  return {
+    dry_run: dryRun,
+    scanned_products: scanned,
+    legacy_images_found: legacyImages,
+    migrated_products: migratedProducts,
+    failures,
+    failed_products: failedProducts,
+    next_cursor: nextCursor,
+    done: entries.length < pageSize,
+  };
+}
+
+async function migrateProductImages({ dryRun = false } = {}) {
   let cursor = null;
   let scanned = 0;
   let legacyImages = 0;
   let migratedProducts = 0;
   let failures = 0;
+  let done = false;
 
-  while (true) {
-    let query = productsRef.orderByKey();
-    if (cursor) query = query.startAt(cursor);
-    const snapshot = await query
-      .limitToFirst(pageSize + (cursor ? 1 : 0))
-      .once('value');
-    const entries = Object.entries(snapshot.val() || {})
-      .filter(([productId]) => !cursor || productId > cursor);
-    if (!entries.length) break;
-
-    for (const [productId, product] of entries) {
-      scanned++;
-      let sources;
-      try {
-        sources = collectLegacyImageSources(product);
-      } catch (error) {
-        failures++;
-        console.error(
-          `Image migration failed for product ${productId}: ` +
-          `${error.code || error.message}`,
-        );
-        continue;
-      }
-      if (!sources.length) continue;
-      legacyImages += sources.length;
-      if (dryRun) continue;
-
-      try {
-        const urlsBySource = new Map();
-        const uploadedByDigest = new Map();
-        for (const source of sources) {
-          const image = decodeLegacyImageSource(source);
-          const digest = crypto.createHash('sha256')
-            .update(image.bytes)
-            .digest('hex');
-          let url = uploadedByDigest.get(digest);
-          if (!url) {
-            url = await uploadLegacyImage(image, github);
-            uploadedByDigest.set(digest, url);
-          }
-          urlsBySource.set(source, url);
-        }
-
-        const result = await productsRef.child(productId).transaction(
-          (current) => {
-            if (!current || typeof current !== 'object') return;
-            const updates = buildProductImageUpdates(current, urlsBySource);
-            if (!Object.keys(updates).length) return;
-            return { ...current, ...updates };
-          },
-        );
-        if (result.committed) migratedProducts++;
-      } catch (error) {
-        failures++;
-        console.error(
-          `Image migration failed for product ${productId}: ` +
-          `${error.code || error.message}`,
-        );
-      }
+  while (!done) {
+    const batch = await migrateProductImageBatch({ cursor, dryRun });
+    scanned += batch.scanned_products;
+    legacyImages += batch.legacy_images_found;
+    migratedProducts += batch.migrated_products;
+    failures += batch.failures;
+    for (const failed of batch.failed_products) {
+      console.error(
+        `Image migration failed for product ${failed.product_id}: ` +
+        failed.error_code,
+      );
     }
-
-    cursor = entries[entries.length - 1][0];
-    if (entries.length < pageSize) break;
+    cursor = batch.next_cursor;
+    done = batch.done;
   }
 
   console.log(JSON.stringify({
@@ -352,4 +390,5 @@ module.exports = {
   buildProductImageUpdates,
   collectLegacyImageSources,
   decodeLegacyImageSource,
+  migrateProductImageBatch,
 };

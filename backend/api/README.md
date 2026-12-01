@@ -93,7 +93,10 @@ code using `POST /v1/otp/verify`. The local challenge allows five attempts and
 enforces a one-minute resend cooldown; Wevlix controls code expiry. A successful
 send response means the request was accepted or queued, not necessarily that
 WhatsApp delivered the message. Live sending requires an accessible approved
-authentication template and a ready Wevlix WhatsApp connection.
+Arabic (`ar`) authentication template and a ready Wevlix WhatsApp connection.
+The backend explicitly sends `locale: "ar"` so template selection does not use
+the English default. Ensure the Arabic authentication template is approved and
+available for the destination; Wevlix may reject the send if it is unavailable.
 
 After deployment, use the HTTPS service URL on every device:
 

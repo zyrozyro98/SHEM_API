@@ -140,6 +140,129 @@ async function postMedia({
   }
 }
 
+async function replaceProfileImageRequest({
+  oldImageUrl,
+  newImageUrl,
+  currentImageUrl = oldImageUrl,
+  uid = 'user-1',
+}) {
+  const environmentKeys = [
+    'GITHUB_TOKEN',
+    'GITHUB_REPOSITORY',
+    'GITHUB_BRANCH',
+    'GITHUB_STOREFRONTS_DIRECTORY',
+    'FIREBASE_STORAGE_BUCKET',
+    'MEDIA_ALLOW_LOCAL_UPLOADS',
+    'NODE_ENV',
+  ];
+  const originalEnvironment = Object.fromEntries(
+    environmentKeys.map((key) => [key, process.env[key]]),
+  );
+  const githubRequests = [];
+  const deletedStorageFiles = [];
+  let profile = {
+    id: 'profile-1',
+    auth_uid: uid,
+    role: 'merchant',
+    profile_image: currentImageUrl,
+  };
+  process.env.GITHUB_TOKEN = 'test-github-token';
+  process.env.GITHUB_REPOSITORY = 'owner/repository';
+  process.env.GITHUB_BRANCH = 'main';
+  process.env.GITHUB_STOREFRONTS_DIRECTORY = 'assets/storefronts';
+  process.env.FIREBASE_STORAGE_BUCKET = 'test-media-bucket';
+  process.env.MEDIA_ALLOW_LOCAL_UPLOADS = 'false';
+  process.env.NODE_ENV = 'test';
+
+  require.cache[nodeFetchPath].exports = async (url, options = {}) => {
+    githubRequests.push({ url: String(url), options });
+    const body = options.method === 'DELETE' ? { commit: { sha: 'deleted' } } : {
+      sha: 'old-file-sha',
+    };
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+  delete require.cache[mediaModulePath];
+
+  const app = express();
+  app.use(express.json());
+  app.use('/media', require(mediaModulePath).createMediaRouter({
+    verifyIdToken: async (token) => {
+      if (token !== validIdToken) throw new Error('Invalid token');
+      return { uid, profile_id: 'profile-1' };
+    },
+    database: () => ({
+      ref: (path) => ({
+        once: async () => ({
+          val: () => path === `auth_index/${uid}`
+            ? { profile_id: 'profile-1' }
+            : { ...profile },
+        }),
+        transaction: async (update) => {
+          const next = update({ ...profile });
+          if (next === undefined) {
+            return {
+              committed: false,
+              snapshot: { val: () => ({ ...profile }) },
+            };
+          }
+          profile = { ...next };
+          return {
+            committed: true,
+            snapshot: { val: () => ({ ...profile }) },
+          };
+        },
+      }),
+    }),
+    storage: () => ({
+      app: { options: { projectId: 'test-project' } },
+      bucket: (bucketName) => ({
+        file: (path) => ({
+          delete: async (options) => {
+            deletedStorageFiles.push({ bucketName, path, options });
+          },
+        }),
+      }),
+    }),
+  }));
+  const server = app.listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/media/profile-image/replace`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${validIdToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          old_image_url: oldImageUrl,
+          new_image_url: newImageUrl,
+        }),
+      },
+    );
+    return {
+      status: response.status,
+      body: await response.json(),
+      profile,
+      deletedStorageFiles,
+      githubRequests,
+    };
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    delete require.cache[mediaModulePath];
+    require.cache[nodeFetchPath].exports = originalNodeFetch;
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
 async function postSwitchSession({
   path,
   body,
@@ -815,4 +938,61 @@ test('media upload stores wallet logos in private storage', async () => {
   assert.equal(result.status, 201);
   assert.equal(result.githubRequest, undefined);
   assert.match(result.body.url, /^gs:\/\/test-private-media\/private\/wallets\/user-1\/.+\.jpg$/);
+});
+
+test('profile image replacement deletes the previous private image', async () => {
+  const result = await replaceProfileImageRequest({
+    oldImageUrl:
+      'gs://test-media-bucket/private/profiles/user-1/old.webp',
+    newImageUrl:
+      'gs://test-media-bucket/private/profiles/user-1/new.webp',
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.profile_image_updated, true);
+  assert.equal(result.body.old_image_deleted, true);
+  assert.equal(
+    result.profile.profile_image,
+    'gs://test-media-bucket/private/profiles/user-1/new.webp',
+  );
+  assert.deepEqual(result.deletedStorageFiles, [{
+    bucketName: 'test-media-bucket',
+    path: 'private/profiles/user-1/old.webp',
+    options: { ignoreNotFound: true },
+  }]);
+});
+
+test('profile image replacement removes an owned storefront image from GitHub', async () => {
+  const result = await replaceProfileImageRequest({
+    oldImageUrl:
+      'https://raw.githubusercontent.com/owner/repository/main/assets/storefronts/old.webp',
+    newImageUrl:
+      'https://raw.githubusercontent.com/owner/repository/main/assets/storefronts/new.webp',
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.old_image_deleted, true);
+  assert.equal(result.githubRequests.length, 2);
+  assert.match(result.githubRequests[0].url, /contents\/assets\/storefronts\/old\.webp\?ref=main$/);
+  assert.equal(result.githubRequests[1].options.method, 'DELETE');
+  assert.equal(
+    JSON.parse(result.githubRequests[1].options.body).sha,
+    'old-file-sha',
+  );
+});
+
+test('profile image replacement rejects an image owned by another user', async () => {
+  const result = await replaceProfileImageRequest({
+    oldImageUrl:
+      'gs://test-media-bucket/private/profiles/user-1/old.webp',
+    newImageUrl:
+      'gs://test-media-bucket/private/profiles/other-user/new.webp',
+  });
+
+  assert.equal(result.status, 400);
+  assert.equal(
+    result.profile.profile_image,
+    'gs://test-media-bucket/private/profiles/user-1/old.webp',
+  );
+  assert.equal(result.deletedStorageFiles.length, 0);
 });

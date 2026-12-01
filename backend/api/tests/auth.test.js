@@ -343,6 +343,7 @@ test('request-otp sends a generated OTP through Wevlix and stores its message ID
     assert.deepEqual(requestPayload, {
       to: '+967771234567',
       clientMessageId: savedChallenge.id,
+      locale: 'ar',
     });
     assert.equal(requestApiKey, 'test-wevlix-api-key');
     assert.equal(savedChallenge.status, 'pending');

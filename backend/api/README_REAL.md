@@ -32,6 +32,7 @@ Endpoints (authenticated endpoints require `Authorization: Bearer <access_token>
 - `PATCH /products/:id` - update product (owner/admin)
 - `GET /product-search` - paginated Arabic/English product search and filters
 - `POST /product-search/sync` - sync Firebase product IDs into the search index
+- `POST /media/profile-image/replace` - update the current profile image and remove its prior owned asset
 - `POST /orders` - create order (authenticated user)
 - `GET /orders` - list orders for authenticated user
 - `POST /payments/proofs` - upload payment proof (multipart form `file`)
@@ -81,6 +82,15 @@ uploads by content hash, and updates image fields only after every image for a
 product has uploaded. It can be safely rerun after an interruption. The initial
 scan still reads existing product records; schedule it during a low-traffic
 period. Images larger than 2 MiB must be resized before they can be migrated.
+
+Admins can also use **صيانة البيانات والصور** in the Flutter admin dashboard.
+It first scans without writing, then submits bounded batches to
+`POST /database/maintenance/product-images` with a Firebase bearer token and
+`{"dry_run":true,"cursor":null}`. After explicit confirmation, the dashboard
+repeats the request with `dry_run:false`, displays progress and failed product
+IDs, and can be safely run again after an interruption. The endpoint resolves
+the current Firebase profile and requires its role to be `admin`; live repair
+requires the same Firebase and GitHub configuration listed above.
 
 Security notes:
 - Ensure `SUPABASE_SERVICE_ROLE_KEY` is kept secret and not exposed to clients.
