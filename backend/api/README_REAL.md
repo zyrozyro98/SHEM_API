@@ -24,6 +24,8 @@ npm run dev
 Endpoints (authenticated endpoints require `Authorization: Bearer <access_token>`):
 - `GET /config/google-sign-in` - public Google Web OAuth client ID for Flutter Web
 - `POST /auth/google/preflight` - verify a Google identity and check for a linked SHEM account without creating a Firebase Auth user
+- `POST /auth/prepare-signup` - persist a short-lived verified OTP signup grant before the app refreshes its Firebase ID token
+- `POST /auth/sync-session` - synchronize the authenticated profile and clear temporary signup claims
 - `GET /products` - public list of available products
 - `GET /products/:id` - product detail
 - `POST /products` - create product (merchant/admin)
@@ -57,6 +59,28 @@ rerun. Configure `FIREBASE_DATABASE_URL`, `FIREBASE_SERVICE_ACCOUNT_JSON`, and
 Firebase database service asks it to refresh the affected product's index after
 product writes, updates, and deletes. Search remains usable from locally cached
 products if the API is unreachable.
+
+### Legacy product images
+
+New product images must be uploaded through `POST /media/upload`; product
+records should store the returned GitHub URL, never a base64 data URI. To move
+older inline product images out of Realtime Database, configure
+`FIREBASE_DATABASE_URL`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `GITHUB_TOKEN`,
+`GITHUB_REPOSITORY`, and optionally `GITHUB_BRANCH` and
+`GITHUB_PRODUCTS_DIRECTORY` in the environment where the command will run.
+The GitHub token needs Contents read/write access to the configured repository.
+Then run:
+
+```bash
+npm run migrate:product-images -- --dry-run
+npm run migrate:product-images
+```
+
+The migration reads products in small key-ordered batches, deduplicates image
+uploads by content hash, and updates image fields only after every image for a
+product has uploaded. It can be safely rerun after an interruption. The initial
+scan still reads existing product records; schedule it during a low-traffic
+period. Images larger than 2 MiB must be resized before they can be migrated.
 
 Security notes:
 - Ensure `SUPABASE_SERVICE_ROLE_KEY` is kept secret and not exposed to clients.
