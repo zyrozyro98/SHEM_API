@@ -11,12 +11,15 @@ function createDatabase(
   initial = {},
   {
     abortFirstTransaction = false,
+    abortTransactionPath,
     authUidOnTransactionAbort,
   } = {},
 ) {
   const values = clone(initial);
   let shouldAbortFirstTransaction = abortFirstTransaction;
   const queries = [];
+  const reads = [];
+  const queryReads = [];
   const getAt = (path) => path
     ? path.split('/').reduce(
         (value, segment) => value?.[segment],
@@ -39,11 +42,17 @@ function createDatabase(
   return {
     values,
     queries,
+    reads,
+    queryReads,
     ref(path = '') {
       let childKey;
       let expectedValue;
       const reference = {
         once: async () => {
+          reads.push(path);
+          if (childKey) {
+            queryReads.push({ path, field: childKey, value: expectedValue });
+          }
           const value = getAt(path);
           const filtered = childKey && value && typeof value === 'object'
             ? Object.fromEntries(
@@ -71,7 +80,8 @@ function createDatabase(
         },
         transaction: async (update) => {
           const current = clone(getAt(path) ?? null);
-          if (shouldAbortFirstTransaction) {
+          if (shouldAbortFirstTransaction &&
+              (!abortTransactionPath || path === abortTransactionPath)) {
             shouldAbortFirstTransaction = false;
             if (authUidOnTransactionAbort && current) {
               setAt(path, {
@@ -107,6 +117,7 @@ async function startDatabaseApp({
   initial = {},
   users = {},
   abortFirstTransaction = false,
+  abortTransactionPath,
   authUidOnTransactionAbort,
   updateMerchantSearchReferences = async () => [],
   restoreMerchantSearchReferences = async () => {},
@@ -114,6 +125,7 @@ async function startDatabaseApp({
 } = {}) {
   const store = createDatabase(initial, {
     abortFirstTransaction,
+    abortTransactionPath,
     authUidOnTransactionAbort,
   });
   const app = express();
@@ -1449,6 +1461,321 @@ test('customer profile reads expose only public merchant fields for other profil
   }
 });
 
+test('authenticated database reads resolve callers without scanning all profiles', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      auth_index: {
+        'uid-customer': { profile_id: 'customer-1' },
+      },
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+        },
+        'another-customer': {
+          id: 'another-customer',
+          role: 'customer',
+          profile_image: `data:image/jpeg;base64,${'A'.repeat(10000)}`,
+        },
+      },
+      settings: { currencies: {} },
+    },
+    users: { 'customer-token': customer },
+  });
+  try {
+    const result = await request(server, 'settings/currencies', {
+      token: 'customer-token',
+    });
+
+    assert.equal(result.status, 200);
+    assert.deepEqual(store.reads, [
+      'auth_index/uid-customer',
+      'profiles/customer-1',
+      'settings/currencies',
+    ]);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('legacy caller lookup repairs auth index using filtered profile queries',
+  async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'customer-1': {
+          id: 'customer-1',
+          role: 'customer',
+          auth_uid: 'uid-customer',
+        },
+      },
+    },
+    users: {
+      'legacy-customer-token': {
+        uid: 'uid-customer',
+        role: 'customer',
+      },
+    },
+    },
+  );
+  try {
+    const first = await request(server, 'settings/currencies', {
+      token: 'legacy-customer-token',
+    });
+    const profileLookupCount = store.reads.filter(
+      (path) => path === 'profiles',
+    ).length;
+    const second = await request(server, 'settings/currencies', {
+      token: 'legacy-customer-token',
+    });
+
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(profileLookupCount, 2);
+    assert.equal(
+      store.values.auth_index['uid-customer'].profile_id,
+      'customer-1',
+    );
+    assert.equal(
+      store.reads.filter((path) => path === 'profiles').length,
+      2,
+    );
+    assert.deepEqual(
+      store.queries.filter((query) => query.path === 'profiles')
+        .map((query) => query.field),
+      ['auth_uid', 'authUid'],
+    );
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('public merchant summaries read only requested profiles and omit images', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        'merchant-1': {
+          id: 'merchant-1',
+          role: 'merchant',
+          shop_name: 'Shop',
+          full_name: 'Owner',
+          is_verified: true,
+          profile_image: `data:image/jpeg;base64,${'A'.repeat(10000)}`,
+        },
+        'merchant-2': {
+          id: 'merchant-2',
+          role: 'merchant',
+          is_archived: true,
+          profile_image: `data:image/jpeg;base64,${'B'.repeat(10000)}`,
+        },
+        'other-merchant': {
+          id: 'other-merchant',
+          role: 'merchant',
+          shop_name: 'Not requested',
+          is_verified: true,
+        },
+      },
+    },
+  });
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}`
+      + '/database/public-merchants?ids=merchant-1,merchant-2',
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(body, {
+      'merchant-1': {
+        id: 'merchant-1',
+        shop_name: 'Shop',
+        full_name: 'Owner',
+        is_archived: false,
+      },
+      'merchant-2': { id: 'merchant-2', is_archived: true },
+    });
+    assert.deepEqual(store.reads, [
+      'profiles/merchant-1',
+      'profiles/merchant-2',
+    ]);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('public marketplace summary initializes once and tracks profile and product changes', async () => {
+  const { server, store } = await startDatabaseApp({
+    initial: {
+      profiles: {
+        admin: {
+          id: 'admin',
+          role: 'admin',
+          auth_uid: 'admin-uid',
+        },
+        customer: { id: 'customer', role: 'customer' },
+        merchant: { id: 'merchant', shop_category: 'Grocery' },
+        'archived-merchant': {
+          id: 'archived-merchant',
+          role: 'merchant',
+          is_archived: true,
+        },
+      },
+      auth_index: {
+        'admin-uid': { profile_id: 'admin', role: 'admin' },
+      },
+      products: {
+        'product-1': {
+          id: 'product-1',
+          price: 100,
+          category: 'Grocery',
+          merchant_id: 'merchant',
+          available: true,
+        },
+        'product-2': {
+          id: 'product-2',
+          price: 900,
+          available: false,
+        },
+        'archived-product': {
+          id: 'archived-product',
+          price: 700,
+          merchant_id: 'archived-merchant',
+          available: true,
+        },
+      },
+      settings: {
+        pricing: {
+          commission_mode: 'percent',
+          commission_value: 10,
+        },
+      },
+    },
+    users: {
+      'admin-token': {
+        uid: 'admin-uid',
+        role: 'admin',
+        profile_id: 'admin',
+      },
+    },
+  });
+  const countsUrl = `http://127.0.0.1:${server.address().port}`
+    + '/database/public-marketplace-counts';
+
+  try {
+    const firstCounts = await fetch(countsUrl);
+    assert.equal(firstCounts.status, 200);
+    assert.deepEqual(await firstCounts.json(), {
+      customer_count: 1,
+      merchant_count: 2,
+      product_count: 1,
+      product_value: 110,
+    });
+
+    const secondCounts = await fetch(countsUrl);
+    assert.deepEqual(await secondCounts.json(), {
+      customer_count: 1,
+      merchant_count: 2,
+      product_count: 1,
+      product_value: 110,
+    });
+    assert.equal(
+      store.reads.filter((path) => path === 'profiles').length,
+      2,
+    );
+    assert.equal(
+      store.queryReads.filter((query) =>
+        query.path === 'profiles' && query.field === 'is_archived'
+      ).length,
+      1,
+    );
+    assert.equal(
+      store.reads.filter((path) => path === 'products').length,
+      1,
+    );
+
+    const profileUpdate = await request(server, 'profiles/customer', {
+      method: 'PUT',
+      token: 'admin-token',
+      body: { id: 'customer', role: 'merchant', shop_name: 'New shop' },
+    });
+    assert.equal(profileUpdate.status, 200);
+
+    const updatedCounts = await fetch(countsUrl);
+    assert.deepEqual(await updatedCounts.json(), {
+      customer_count: 0,
+      merchant_count: 3,
+      product_count: 1,
+      product_value: 110,
+    });
+
+    const productUpdate = await request(server, 'products/product-1', {
+      method: 'PUT',
+      token: 'admin-token',
+      body: {
+        id: 'product-1',
+        price: 200,
+        category: 'Grocery',
+        merchant_id: 'merchant',
+        available: true,
+      },
+    });
+    assert.equal(productUpdate.status, 200);
+
+    const pricedCounts = await fetch(countsUrl);
+    assert.deepEqual(await pricedCounts.json(), {
+      customer_count: 0,
+      merchant_count: 3,
+      product_count: 1,
+      product_value: 220,
+    });
+
+    const pricingUpdate = await request(server, 'settings/pricing', {
+      method: 'PUT',
+      token: 'admin-token',
+      body: {
+        commission_mode: 'percent',
+        commission_value: 20,
+      },
+    });
+    assert.equal(pricingUpdate.status, 200);
+
+    const reconfiguredCounts = await fetch(countsUrl);
+    assert.deepEqual(await reconfiguredCounts.json(), {
+      customer_count: 0,
+      merchant_count: 3,
+      product_count: 1,
+      product_value: 240,
+    });
+
+    const archiveMerchant = await request(
+      server,
+      'profiles/merchant',
+      {
+        method: 'PATCH',
+        token: 'admin-token',
+        body: { is_archived: true },
+      },
+    );
+    assert.equal(archiveMerchant.status, 200);
+    assert.equal(store.values.profiles.merchant.is_archived, true);
+    assert.equal(
+      store.reads.filter((path) => path === 'products').length,
+      3,
+    );
+
+    const archivedCounts = await fetch(countsUrl);
+    assert.deepEqual(await archivedCounts.json(), {
+      customer_count: 0,
+      merchant_count: 3,
+      product_count: 0,
+      product_value: 0,
+    });
+  } finally {
+    await closeServer(server);
+  }
+});
+
 test('drivers can read only their own preferences', async () => {
   const { server } = await startDatabaseApp({
     initial: {
@@ -2076,6 +2403,7 @@ test('customer profile patch recovers from an aborted write transaction', async 
     },
     users: { 'customer-token': customer },
     abortFirstTransaction: true,
+    abortTransactionPath: 'profiles/customer-1',
   });
   try {
     const result = await request(server, 'profiles/customer-1', {
@@ -2118,6 +2446,7 @@ test('profile patch rechecks ownership before recovering an aborted transaction'
     },
     users: { 'customer-token': customer },
     abortFirstTransaction: true,
+    abortTransactionPath: 'profiles/customer-1',
     authUidOnTransactionAbort: 'uid-other',
   });
   try {
@@ -2859,8 +3188,14 @@ test('merchant product updates reject negative stock', async () => {
 
 test('checkout creates a server-priced order and customer mirror atomically',
   async () => {
+    const initial = checkoutDatabase();
+    initial.profiles['admin-1'] = {
+      id: 'admin-1',
+      role: 'admin',
+      full_name: 'Admin',
+    };
     const { server, store } = await startDatabaseApp({
-      initial: checkoutDatabase(),
+      initial,
       users: { 'customer-token': customer },
     });
     try {
@@ -2888,6 +3223,27 @@ test('checkout creates a server-priced order and customer mirror atomically',
           .profile_id,
         'customer-1',
       );
+      const safeOrderId = result.body.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      assert.equal(
+        store.values.notifications[
+          `profile-admin-1-order-${safeOrderId}-created`
+        ].recipient_role,
+        'admin',
+      );
+      assert.equal(
+        store.reads.filter((path) => path === 'products').length,
+        0,
+      );
+      assert.equal(
+        store.queries.filter((query) => query.path === 'profiles').length,
+        3,
+      );
+      assert.equal(
+        store.reads.filter((path) => path === 'profiles').length,
+        3,
+      );
+      assert.ok(store.reads.includes('products/product-1'));
+      assert.ok(store.reads.includes('profiles/merchant-1'));
     } finally {
       await closeServer(server);
     }

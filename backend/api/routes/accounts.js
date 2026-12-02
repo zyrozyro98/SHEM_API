@@ -6,6 +6,13 @@ const {
   getFirebaseStorage,
 } = require('../services/firebase_admin');
 const { normalizePhone, passwordMatches } = require('../services/auth_utils');
+const {
+  getMarketplaceProfileCounts,
+  updateMarketplaceProfileCounts,
+} = require('../services/marketplace_profile_counts');
+const {
+  rebuildMarketplaceProductSummary,
+} = require('../services/marketplace_product_summary');
 
 const terminalCustomerStatuses = new Set(['delivered', 'cancelled']);
 const terminalMerchantStatuses = new Set([
@@ -160,6 +167,16 @@ function createFirebaseDependencies() {
       return snapshot.val() ?? {};
     },
     update: (updates) => getFirebaseDatabase().ref().update(updates),
+    ensureMarketplaceProfileCounts: () =>
+      getMarketplaceProfileCounts(getFirebaseDatabase()),
+    updateMarketplaceProfileCounts: (before, after) =>
+      updateMarketplaceProfileCounts(
+        getFirebaseDatabase(),
+        before,
+        after,
+      ),
+    rebuildMarketplaceProductSummary: () =>
+      rebuildMarketplaceProductSummary(getFirebaseDatabase()),
     deleteAuthUser: (uid) => getFirebaseAuth().deleteUser(uid),
     deleteAccountMedia: async ({ profileId, profileIdAlias, uid }) => {
       const bucket = getFirebaseStorage().bucket();
@@ -187,6 +204,10 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
   const {
     read,
     update,
+    ensureMarketplaceProfileCounts = async () => {},
+    updateMarketplaceProfileCounts: updateCounts = async () => {},
+    rebuildMarketplaceProductSummary: rebuildProductSummary =
+      async () => {},
     deleteAuthUser,
     deleteAccountMedia = async () => {},
     submitDeletionRequest,
@@ -431,6 +452,7 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
       const updates = {
         [`profiles/${targetKey}`]: null,
       };
+      let productSummaryChanged = false;
       const restoreUpdates = {
         [`profiles/${targetKey}`]: target,
       };
@@ -545,6 +567,7 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           if (!new Set([targetKey, String(target.id ?? '')]).has(ownerId)) {
             continue;
           }
+          productSummaryChanged = true;
           updates[`products/${key}/available`] = false;
           updates[`products/${key}/requested_available`] = false;
           updates[`products/${key}/is_archived`] = true;
@@ -568,6 +591,7 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           uid: authUid,
         });
       }
+      await ensureMarketplaceProfileCounts();
       await update(updates);
       if (authUid) {
         try {
@@ -578,6 +602,10 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
             throw error;
           }
         }
+      }
+      await updateCounts(target, null);
+      if (productSummaryChanged) {
+        await rebuildProductSummary();
       }
 
       return res.json({ success: true });

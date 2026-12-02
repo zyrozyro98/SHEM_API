@@ -231,6 +231,7 @@ const createOtpChallenge = (now = Date.now()) => ({
 });
 
 function createFirebaseDependencies({
+  database = getFirebaseDatabase,
   getOtpDatabase = getFirebaseDatabase,
   verifyOtp = verifyOtpWithWevlix,
 } = {}) {
@@ -399,19 +400,36 @@ function createFirebaseDependencies({
   };
 
   const readProfile = async (profileId) => {
-    const snapshot = await getFirebaseDatabase()
+    const snapshot = await database()
       .ref(`profiles/${profileId}`).once('value');
     return snapshot.val();
   };
   const readAuthIndex = async (uid) => {
-    const snapshot = await getFirebaseDatabase()
+    const snapshot = await database()
       .ref(`auth_index/${uid}`).once('value');
     return snapshot.val() ?? {};
+  };
+  const findProfileByChild = async (field, value) => {
+    if (!value) return null;
+    const snapshot = await database().ref('profiles')
+      .orderByChild(field).equalTo(value).once('value');
+    const profiles = snapshot.val();
+    if (!profiles || typeof profiles !== 'object') return null;
+    const [profileId, profile] = Object.entries(profiles)[0] ?? [];
+    return profileId ? { profileId, profile } : null;
   };
   const findProfileByVerifiedEmail = async (email) => {
     const normalizedEmail = String(email ?? '').trim().toLowerCase();
     if (!normalizedEmail) return null;
-    const snapshot = await getFirebaseDatabase()
+    const exactEmail = String(email ?? '').trim();
+    for (const field of ['google_email', 'email']) {
+      for (const value of new Set([normalizedEmail, exactEmail])) {
+        const match = await findProfileByChild(field, value);
+        if (match) return match;
+      }
+    }
+
+    const snapshot = await database()
       .ref('profiles').once('value');
     const profiles = snapshot.val();
     if (!profiles || typeof profiles !== 'object') return null;
@@ -425,8 +443,18 @@ function createFirebaseDependencies({
     return null;
   };
   const findProfileByGoogleIdentity = async (uid, email) => {
+    const normalizedUid = String(uid ?? '').trim();
     const normalizedEmail = String(email ?? '').trim().toLowerCase();
-    const snapshot = await getFirebaseDatabase().ref('profiles').once('value');
+    if (!normalizedUid && !normalizedEmail) return null;
+    const uidMatch = await findProfileByChild('google_uid', normalizedUid);
+    if (uidMatch) return uidMatch;
+    const emailMatch = await findProfileByChild(
+      'google_email',
+      normalizedEmail,
+    );
+    if (emailMatch) return emailMatch;
+
+    const snapshot = await database().ref('profiles').once('value');
     const profiles = snapshot.val();
     if (!profiles || typeof profiles !== 'object') return null;
     for (const [profileId, profile] of Object.entries(profiles)) {
@@ -435,7 +463,7 @@ function createFirebaseDependencies({
         .trim()
         .toLowerCase();
       if (
-        linkedUid === uid ||
+        linkedUid === normalizedUid ||
         (normalizedEmail && linkedEmail === normalizedEmail)
       ) {
         return { profileId, profile };
@@ -501,19 +529,10 @@ function createFirebaseDependencies({
         }
       }
 
-      const profilesSnapshot = await getFirebaseDatabase()
-        .ref('profiles')
-        .once('value');
-      const profiles = profilesSnapshot.val();
-      if (profiles && typeof profiles === 'object') {
-        for (const [profileId, profile] of Object.entries(profiles)) {
-          const linkedUid = String(
-            profile?.auth_uid ?? profile?.authUid ?? '',
-          ).trim();
-          if (linkedUid === uid) {
-            return { profileId, profile, authIndex };
-          }
-        }
+      const normalizedUid = String(uid ?? '').trim();
+      for (const field of ['auth_uid', 'authUid']) {
+        const match = await findProfileByChild(field, normalizedUid);
+        if (match) return { ...match, authIndex };
       }
       return { profileId: '', profile: null, authIndex };
     },
@@ -522,7 +541,7 @@ function createFirebaseDependencies({
     verifyGoogleIdentityToken,
     findGoogleAuthUserByEmail,
     syncAuthIndex: (uid, profileId, profile) =>
-      getFirebaseDatabase().ref().update({
+      database().ref().update({
         [`auth_index/${uid}/phone`]: profile.phone ?? null,
         [`auth_index/${uid}/email`]: profile.email ?? null,
         [`auth_index/${uid}/profile_id`]: profileId,
@@ -531,17 +550,17 @@ function createFirebaseDependencies({
         [`profiles/${profileId}/id`]: profileId,
       }),
     storePhoneChangeVerification: (uid, verification) =>
-      getFirebaseDatabase()
+      database()
         .ref(`phone_change_verifications/${uid}`)
         .set(verification),
     syncVerifiedEmail: (profileId, email) =>
-      getFirebaseDatabase().ref(`profiles/${profileId}`).update({
+      database().ref(`profiles/${profileId}`).update({
         email,
         email_verified: true,
         pending_email: null,
       }),
     updateGoogleLink: (profileId, uid, email) =>
-      getFirebaseDatabase().ref(`profiles/${profileId}`).update({
+      database().ref(`profiles/${profileId}`).update({
         auth_provider: 'google',
         google_uid: uid,
         google_email: email,
@@ -558,7 +577,7 @@ function createFirebaseDependencies({
       });
     },
     updateProfilePassword: (profileId, passwordHash) =>
-      getFirebaseDatabase().ref(`profiles/${profileId}`)
+      database().ref(`profiles/${profileId}`)
         .update({ password_hash: passwordHash }),
     updateAuthPassword: (uid, password) =>
       getFirebaseAuth().updateUser(uid, { password }),

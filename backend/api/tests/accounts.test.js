@@ -19,6 +19,8 @@ async function requestDeletion(
   const authDeletions = [];
   const mediaDeletions = [];
   const updates = [];
+  const countInitializations = [];
+  const profileCountChanges = [];
   const dependencies = {
     read: async (path) => structuredClone(pathValue(data, path) ?? {}),
     update: async (changes) => {
@@ -27,6 +29,10 @@ async function requestDeletion(
         setPath(data, path, value);
       }
     },
+    ensureMarketplaceProfileCounts: async () =>
+      countInitializations.push(true),
+    updateMarketplaceProfileCounts: async (before, after) =>
+      profileCountChanges.push([before, after]),
     deleteAuthUser: deleteAuthUser ?? (async (uid) => authDeletions.push(uid)),
     deleteAccountMedia: async (account) => mediaDeletions.push(account),
   };
@@ -54,6 +60,8 @@ async function requestDeletion(
       authDeletions,
       mediaDeletions,
       updates,
+      countInitializations,
+      profileCountChanges,
     };
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -226,6 +234,9 @@ test('customer can delete after all orders are delivered or cancelled', async ()
 
   assert.equal(result.status, 200);
   assert.equal(data.profiles.customer, undefined);
+  assert.equal(result.countInitializations.length, 1);
+  assert.equal(result.profileCountChanges[0][0].role, 'customer');
+  assert.equal(result.profileCountChanges[0][1], null);
   assert.equal(data.customers.customer, undefined);
   assert.equal(data.notifications.customerNotification, undefined);
   assert.deepEqual(data.notifications.otherNotification, {

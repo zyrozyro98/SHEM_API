@@ -15,6 +15,7 @@ const {
 
 const maxImageBytes = 2 * 1024 * 1024;
 const maxVideoBytes = 12 * 1024 * 1024;
+const maxLegacyProfileImageLength = 4 * 1024 * 1024;
 const mediaDirectories = {
   products: process.env.GITHUB_PRODUCTS_DIRECTORY?.trim() || 'assets/products',
   promotions:
@@ -199,14 +200,49 @@ function createFirebaseDependencies({
       return snapshot.val();
     },
     resolveProfileByUid: async (uid) => {
-      const snapshot = await database().ref('profiles').once('value');
-      const profiles = snapshot.val();
-      if (!profiles || typeof profiles !== 'object') return null;
-      for (const [profileId, profile] of Object.entries(profiles)) {
-        const linkedUid = String(
-          profile?.auth_uid ?? profile?.authUid ?? '',
-        ).trim();
-        if (linkedUid === uid) return { profileId, profile };
+      const normalizedUid = String(uid ?? '').trim();
+      if (!normalizedUid) return null;
+      const db = database();
+      const authIndex = (await db.ref(`auth_index/${normalizedUid}`)
+        .once('value')).val() ?? {};
+      const indexedProfileId = String(
+        authIndex.profile_id ??
+          normalizeYemenPhoneKey(authIndex.phone) ??
+          normalizedUid,
+      ).trim();
+      const indexedProfile = (await db.ref(`profiles/${indexedProfileId}`)
+        .once('value')).val();
+      const indexedUid = String(
+        indexedProfile?.auth_uid ?? indexedProfile?.authUid ?? '',
+      ).trim();
+      if (
+        indexedProfile &&
+        (!indexedUid || indexedUid === normalizedUid)
+      ) {
+        return { profileId: indexedProfileId, profile: indexedProfile };
+      }
+
+      for (const field of ['auth_uid', 'authUid']) {
+        const snapshot = await db.ref('profiles').orderByChild(field)
+          .equalTo(normalizedUid).once('value');
+        const profiles = snapshot.val();
+        if (!profiles || typeof profiles !== 'object') continue;
+        for (const [profileId, profile] of Object.entries(profiles)) {
+          const linkedUid = String(
+            profile?.auth_uid ?? profile?.authUid ?? '',
+          ).trim();
+          if (linkedUid !== normalizedUid) continue;
+          try {
+            await db.ref(`auth_index/${normalizedUid}`)
+              .update({ profile_id: profileId });
+          } catch (error) {
+            console.error(
+              'Auth profile index repair failed:',
+              error.code ?? error.message,
+            );
+          }
+          return { profileId, profile };
+        }
       }
       return null;
     },
@@ -708,18 +744,35 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
     async (req, res) => {
       const uid = String(req.firebaseUser?.uid ?? '').trim();
       const oldImageInput = req.body?.old_image_url;
+      const oldImageHashInput = req.body?.old_image_sha256;
       const newImageInput = req.body?.new_image_url;
       if (
         oldImageInput != null && typeof oldImageInput !== 'string' ||
+        oldImageHashInput != null && typeof oldImageHashInput !== 'string' ||
         newImageInput != null && typeof newImageInput !== 'string'
       ) {
         return res.status(400).json({ error_code: 'invalid_profile_image' });
       }
       const oldImage = oldImageInput?.trim() || null;
+      const oldImageSha256 = oldImageHashInput?.trim().toLowerCase() || null;
       const newImage = newImageInput?.trim() || null;
-      if (!uid || oldImage?.length > 4096 || newImage?.length > 4096) {
+      const oldImageTooLong = oldImage?.length > 4096 &&
+        (!oldImage.toLowerCase().startsWith('data:image/') ||
+          oldImage.length > maxLegacyProfileImageLength);
+      if (
+        !uid ||
+        oldImageSha256 && !/^[a-f0-9]{64}$/.test(oldImageSha256) ||
+        oldImageSha256 && oldImageInput != null ||
+        oldImageTooLong ||
+        newImage?.length > 4096
+      ) {
         return res.status(400).json({ error_code: 'invalid_profile_image' });
       }
+      const matchesOldImage = (value) => oldImageSha256
+        ? crypto.createHash('sha256')
+          .update(String(value ?? ''))
+          .digest('hex') === oldImageSha256
+        : String(value ?? '') === (oldImage ?? '');
 
       try {
         const db = databaseProvider();
@@ -743,7 +796,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
         if (!profile || linkedUid !== uid) {
           return res.status(403).json({ error_code: 'forbidden' });
         }
-        if (String(profile.profile_image ?? '') !== (oldImage ?? '')) {
+        if (!matchesOldImage(profile.profile_image)) {
           return res.status(409).json({
             error_code: 'profile_image_changed',
           });
@@ -754,7 +807,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
             error_code: 'invalid_profile_image',
           });
         }
-        if (oldImage === newImage) {
+        if (!oldImageSha256 && oldImage === newImage) {
           return res.json({
             success: true,
             profile_image_updated: true,
@@ -767,7 +820,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
             current?.auth_uid ?? current?.authUid ?? '',
           ).trim();
           if (!current || currentUid !== uid ||
-              String(current.profile_image ?? '') !== (oldImage ?? '')) {
+              !matchesOldImage(current.profile_image)) {
             return;
           }
           return { ...current, profile_image: newImage };
@@ -778,7 +831,7 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
           });
         }
 
-        let oldImageDeleted = !oldImage ||
+        let oldImageDeleted = Boolean(oldImageSha256) || !oldImage ||
           oldImage.startsWith('data:image/');
         const oldAsset = profileImageAsset(oldImage, uid);
         if (oldAsset) {

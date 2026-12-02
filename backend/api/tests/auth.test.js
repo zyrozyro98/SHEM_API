@@ -59,6 +59,68 @@ test('production auth dependencies wire the Wevlix OTP sender and challenge buil
   assert.equal(typeof dependencies.findGoogleAuthUserByEmail, 'function');
 });
 
+test('legacy auth profile resolution uses filtered UID queries', async () => {
+  const reads = [];
+  const values = {
+    'auth_index/user-1': {},
+    'profiles/profile-1': null,
+    profiles: {
+      'profile-1': {
+        id: 'profile-1',
+        role: 'customer',
+        auth_uid: 'user-1',
+      },
+    },
+  };
+  const database = {
+    ref: (path = '') => {
+      let childKey;
+      let expectedValue;
+      const reference = {
+        once: async () => {
+          reads.push({ path, childKey, expectedValue });
+          const value = values[path];
+          const filtered = childKey && value && typeof value === 'object'
+            ? Object.fromEntries(
+                Object.entries(value).filter(([, entry]) =>
+                  String(entry?.[childKey] ?? '') ===
+                    String(expectedValue ?? ''),
+                ),
+              )
+            : value;
+          return { val: () => filtered ?? null };
+        },
+        orderByChild: (key) => {
+          childKey = key;
+          return reference;
+        },
+        equalTo: (value) => {
+          expectedValue = value;
+          return reference;
+        },
+      };
+      return reference;
+    },
+  };
+  const dependencies = authRouter.createFirebaseDependencies({
+    database: () => database,
+  });
+
+  const result = await dependencies.resolveProfile('user-1', {});
+
+  assert.equal(result.profileId, 'profile-1');
+  assert.equal(
+    reads.some((read) => read.path === 'profiles' && !read.childKey),
+    false,
+  );
+  assert.ok(reads.some(
+    (read) =>
+      read.path === 'profiles' &&
+      read.childKey === 'auth_uid' &&
+      read.expectedValue === 'user-1',
+  ));
+});
+
 test('message ID persistence uses the challenge snapshot when transaction cache is empty', async () => {
   const challenge = {
     id: 'existing-challenge',
