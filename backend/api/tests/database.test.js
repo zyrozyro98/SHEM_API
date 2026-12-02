@@ -7,19 +7,9 @@ function clone(value) {
   return value == null ? value : JSON.parse(JSON.stringify(value));
 }
 
-function createDatabase(
-  initial = {},
-  {
-    abortFirstTransaction = false,
-    abortTransactionPath,
-    authUidOnTransactionAbort,
-  } = {},
-) {
+function createDatabase(initial = {}) {
   const values = clone(initial);
-  let shouldAbortFirstTransaction = abortFirstTransaction;
-  const queries = [];
   const reads = [];
-  const queryReads = [];
   const getAt = (path) => path
     ? path.split('/').reduce(
         (value, segment) => value?.[segment],
@@ -41,59 +31,43 @@ function createDatabase(
   };
   return {
     values,
-    queries,
     reads,
-    queryReads,
     ref(path = '') {
-      let childKey;
-      let expectedValue;
+      let childField = null;
+      let equalValue;
+      let firstLimit = null;
       const reference = {
+        orderByChild(field) {
+          childField = field;
+          return reference;
+        },
+        equalTo(value) {
+          equalValue = value;
+          return reference;
+        },
+        limitToFirst(limit) {
+          firstLimit = limit;
+          return reference;
+        },
         once: async () => {
-          reads.push(path);
-          if (childKey) {
-            queryReads.push({ path, field: childKey, value: expectedValue });
+          reads.push({ path, childField, equalValue });
+          let value = clone(getAt(path) ?? null);
+          if (childField && value && typeof value === 'object') {
+            let entries = Object.entries(value).filter(([, child]) =>
+              child?.[childField] === equalValue
+            );
+            if (firstLimit != null) entries = entries.slice(0, firstLimit);
+            value = Object.fromEntries(entries);
           }
-          const value = getAt(path);
-          const filtered = childKey && value && typeof value === 'object'
-            ? Object.fromEntries(
-                Object.entries(value).filter(([, entry]) =>
-                  String(entry?.[childKey] ?? '') ===
-                    String(expectedValue ?? ''),
-                ),
-              )
-            : value;
-          return { val: () => clone(filtered ?? null) };
-        },
-        orderByChild: (key) => {
-          childKey = key;
-          queries.push({ path, field: key });
-          return reference;
-        },
-        equalTo: (value) => {
-          expectedValue = value;
-          return reference;
+          return { val: () => clone(value) };
         },
         update: async (updates) => {
           for (const [updatePath, next] of Object.entries(updates)) {
-            setAt(path ? `${path}/${updatePath}` : updatePath, next);
+            setAt(updatePath, next);
           }
         },
         transaction: async (update) => {
           const current = clone(getAt(path) ?? null);
-          if (shouldAbortFirstTransaction &&
-              (!abortTransactionPath || path === abortTransactionPath)) {
-            shouldAbortFirstTransaction = false;
-            if (authUidOnTransactionAbort && current) {
-              setAt(path, {
-                ...current,
-                auth_uid: authUidOnTransactionAbort,
-              });
-            }
-            return {
-              committed: false,
-              snapshot: { val: () => clone(current) },
-            };
-          }
           const next = update(current);
           if (next === undefined) {
             return {
@@ -116,23 +90,14 @@ function createDatabase(
 async function startDatabaseApp({
   initial = {},
   users = {},
-  abortFirstTransaction = false,
-  abortTransactionPath,
-  authUidOnTransactionAbort,
   updateMerchantSearchReferences = async () => [],
   restoreMerchantSearchReferences = async () => {},
-  runProductImageMigrationBatch = async () => ({}),
 } = {}) {
-  const store = createDatabase(initial, {
-    abortFirstTransaction,
-    abortTransactionPath,
-    authUidOnTransactionAbort,
-  });
+  const store = createDatabase(initial);
   const app = express();
   app.use(express.json());
   app.use('/database', createDatabaseRouter({
     database: () => store,
-    runProductImageMigrationBatch,
     updateMerchantSearchReferences,
     restoreMerchantSearchReferences,
     verifyIdToken: async (token) => {
@@ -178,6 +143,16 @@ async function request(server, path, {
   return { status: response.status, body: await response.json() };
 }
 
+async function notificationsListRequest(server, { token } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(
+    `http://127.0.0.1:${server.address().port}/database/notifications`,
+    { headers },
+  );
+  return { status: response.status, body: await response.json() };
+}
+
 async function merchantTransferRequest(server, {
   token = 'admin-token',
   sourceMerchantId = 'merchant-source',
@@ -213,25 +188,6 @@ async function changePhoneRequest(server, {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ phone }),
-    },
-  );
-  return { status: response.status, body: await response.json() };
-}
-
-async function productImageMaintenanceRequest(server, {
-  token = 'admin-token',
-  body = { dry_run: true },
-} = {}) {
-  const response = await fetch(
-    `http://127.0.0.1:${server.address().port}` +
-      '/database/maintenance/product-images',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
     },
   );
   return { status: response.status, body: await response.json() };
@@ -322,8 +278,6 @@ test('phone migration preserves UID and moves customer data and references', asy
         profile_id: oldProfileId,
         role: 'customer',
         otp_signup: true,
-        otp_verified: true,
-        otp_signup_expires_at_ms: Date.now() + 60_000,
       },
     },
   });
@@ -633,7 +587,6 @@ for (const role of ['merchant', 'driver']) {
           role: 'customer',
           otp_verified: true,
           otp_signup: true,
-          otp_signup_expires_at_ms: Date.now() + 60_000,
         },
       },
     });
@@ -689,7 +642,6 @@ test('verified signup with a released phone may create a profile using a fresh U
         role: 'customer',
         otp_verified: true,
         otp_signup: true,
-        otp_signup_expires_at_ms: Date.now() + 60_000,
       },
     },
   });
@@ -723,40 +675,6 @@ test('verified signup with a released phone may create a profile using a fresh U
   }
 });
 
-test('expired signup authorization cannot create a profile', async () => {
-  const phoneKey = '967771111111';
-  const { server, store } = await startDatabaseApp({
-    users: {
-      'expired-signup-token': {
-        uid: 'expired-signup-uid',
-        profile_id: phoneKey,
-        role: 'customer',
-        otp_verified: true,
-        otp_signup: true,
-        otp_signup_expires_at_ms: Date.now() - 1,
-      },
-    },
-  });
-
-  try {
-    const result = await request(server, `profiles/${phoneKey}`, {
-      method: 'PUT',
-      token: 'expired-signup-token',
-      body: {
-        id: phoneKey,
-        phone: '+967771111111',
-        role: 'customer',
-        auth_uid: 'expired-signup-uid',
-      },
-    });
-
-    assert.equal(result.status, 401);
-    assert.equal(store.values.profiles?.[phoneKey], undefined);
-  } finally {
-    await closeServer(server);
-  }
-});
-
 test('Google profile creation requires the verified Google identity in the token', async () => {
   const phoneKey = '967771111111';
   const uid = 'google-auth-uid';
@@ -767,8 +685,6 @@ test('Google profile creation requires the verified Google identity in the token
         profile_id: phoneKey,
         role: 'customer',
         otp_signup: true,
-        otp_verified: true,
-        otp_signup_expires_at_ms: Date.now() + 60_000,
         email: 'google@example.com',
         email_verified: true,
         firebase: {
@@ -826,8 +742,6 @@ test('a verified signup UID cannot create another phone profile', async () => {
         profile_id: firstPhoneKey,
         role: 'customer',
         otp_signup: true,
-        otp_verified: true,
-        otp_signup_expires_at_ms: Date.now() + 60_000,
       },
     },
   });
@@ -1461,321 +1375,6 @@ test('customer profile reads expose only public merchant fields for other profil
   }
 });
 
-test('authenticated database reads resolve callers without scanning all profiles', async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      auth_index: {
-        'uid-customer': { profile_id: 'customer-1' },
-      },
-      profiles: {
-        'customer-1': {
-          id: 'customer-1',
-          role: 'customer',
-          auth_uid: 'uid-customer',
-        },
-        'another-customer': {
-          id: 'another-customer',
-          role: 'customer',
-          profile_image: `data:image/jpeg;base64,${'A'.repeat(10000)}`,
-        },
-      },
-      settings: { currencies: {} },
-    },
-    users: { 'customer-token': customer },
-  });
-  try {
-    const result = await request(server, 'settings/currencies', {
-      token: 'customer-token',
-    });
-
-    assert.equal(result.status, 200);
-    assert.deepEqual(store.reads, [
-      'auth_index/uid-customer',
-      'profiles/customer-1',
-      'settings/currencies',
-    ]);
-  } finally {
-    await closeServer(server);
-  }
-});
-
-test('legacy caller lookup repairs auth index using filtered profile queries',
-  async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      profiles: {
-        'customer-1': {
-          id: 'customer-1',
-          role: 'customer',
-          auth_uid: 'uid-customer',
-        },
-      },
-    },
-    users: {
-      'legacy-customer-token': {
-        uid: 'uid-customer',
-        role: 'customer',
-      },
-    },
-    },
-  );
-  try {
-    const first = await request(server, 'settings/currencies', {
-      token: 'legacy-customer-token',
-    });
-    const profileLookupCount = store.reads.filter(
-      (path) => path === 'profiles',
-    ).length;
-    const second = await request(server, 'settings/currencies', {
-      token: 'legacy-customer-token',
-    });
-
-    assert.equal(first.status, 200);
-    assert.equal(second.status, 200);
-    assert.equal(profileLookupCount, 2);
-    assert.equal(
-      store.values.auth_index['uid-customer'].profile_id,
-      'customer-1',
-    );
-    assert.equal(
-      store.reads.filter((path) => path === 'profiles').length,
-      2,
-    );
-    assert.deepEqual(
-      store.queries.filter((query) => query.path === 'profiles')
-        .map((query) => query.field),
-      ['auth_uid', 'authUid'],
-    );
-  } finally {
-    await closeServer(server);
-  }
-});
-
-test('public merchant summaries read only requested profiles and omit images', async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      profiles: {
-        'merchant-1': {
-          id: 'merchant-1',
-          role: 'merchant',
-          shop_name: 'Shop',
-          full_name: 'Owner',
-          is_verified: true,
-          profile_image: `data:image/jpeg;base64,${'A'.repeat(10000)}`,
-        },
-        'merchant-2': {
-          id: 'merchant-2',
-          role: 'merchant',
-          is_archived: true,
-          profile_image: `data:image/jpeg;base64,${'B'.repeat(10000)}`,
-        },
-        'other-merchant': {
-          id: 'other-merchant',
-          role: 'merchant',
-          shop_name: 'Not requested',
-          is_verified: true,
-        },
-      },
-    },
-  });
-  try {
-    const response = await fetch(
-      `http://127.0.0.1:${server.address().port}`
-      + '/database/public-merchants?ids=merchant-1,merchant-2',
-    );
-    const body = await response.json();
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(body, {
-      'merchant-1': {
-        id: 'merchant-1',
-        shop_name: 'Shop',
-        full_name: 'Owner',
-        is_archived: false,
-      },
-      'merchant-2': { id: 'merchant-2', is_archived: true },
-    });
-    assert.deepEqual(store.reads, [
-      'profiles/merchant-1',
-      'profiles/merchant-2',
-    ]);
-  } finally {
-    await closeServer(server);
-  }
-});
-
-test('public marketplace summary initializes once and tracks profile and product changes', async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      profiles: {
-        admin: {
-          id: 'admin',
-          role: 'admin',
-          auth_uid: 'admin-uid',
-        },
-        customer: { id: 'customer', role: 'customer' },
-        merchant: { id: 'merchant', shop_category: 'Grocery' },
-        'archived-merchant': {
-          id: 'archived-merchant',
-          role: 'merchant',
-          is_archived: true,
-        },
-      },
-      auth_index: {
-        'admin-uid': { profile_id: 'admin', role: 'admin' },
-      },
-      products: {
-        'product-1': {
-          id: 'product-1',
-          price: 100,
-          category: 'Grocery',
-          merchant_id: 'merchant',
-          available: true,
-        },
-        'product-2': {
-          id: 'product-2',
-          price: 900,
-          available: false,
-        },
-        'archived-product': {
-          id: 'archived-product',
-          price: 700,
-          merchant_id: 'archived-merchant',
-          available: true,
-        },
-      },
-      settings: {
-        pricing: {
-          commission_mode: 'percent',
-          commission_value: 10,
-        },
-      },
-    },
-    users: {
-      'admin-token': {
-        uid: 'admin-uid',
-        role: 'admin',
-        profile_id: 'admin',
-      },
-    },
-  });
-  const countsUrl = `http://127.0.0.1:${server.address().port}`
-    + '/database/public-marketplace-counts';
-
-  try {
-    const firstCounts = await fetch(countsUrl);
-    assert.equal(firstCounts.status, 200);
-    assert.deepEqual(await firstCounts.json(), {
-      customer_count: 1,
-      merchant_count: 2,
-      product_count: 1,
-      product_value: 110,
-    });
-
-    const secondCounts = await fetch(countsUrl);
-    assert.deepEqual(await secondCounts.json(), {
-      customer_count: 1,
-      merchant_count: 2,
-      product_count: 1,
-      product_value: 110,
-    });
-    assert.equal(
-      store.reads.filter((path) => path === 'profiles').length,
-      2,
-    );
-    assert.equal(
-      store.queryReads.filter((query) =>
-        query.path === 'profiles' && query.field === 'is_archived'
-      ).length,
-      1,
-    );
-    assert.equal(
-      store.reads.filter((path) => path === 'products').length,
-      1,
-    );
-
-    const profileUpdate = await request(server, 'profiles/customer', {
-      method: 'PUT',
-      token: 'admin-token',
-      body: { id: 'customer', role: 'merchant', shop_name: 'New shop' },
-    });
-    assert.equal(profileUpdate.status, 200);
-
-    const updatedCounts = await fetch(countsUrl);
-    assert.deepEqual(await updatedCounts.json(), {
-      customer_count: 0,
-      merchant_count: 3,
-      product_count: 1,
-      product_value: 110,
-    });
-
-    const productUpdate = await request(server, 'products/product-1', {
-      method: 'PUT',
-      token: 'admin-token',
-      body: {
-        id: 'product-1',
-        price: 200,
-        category: 'Grocery',
-        merchant_id: 'merchant',
-        available: true,
-      },
-    });
-    assert.equal(productUpdate.status, 200);
-
-    const pricedCounts = await fetch(countsUrl);
-    assert.deepEqual(await pricedCounts.json(), {
-      customer_count: 0,
-      merchant_count: 3,
-      product_count: 1,
-      product_value: 220,
-    });
-
-    const pricingUpdate = await request(server, 'settings/pricing', {
-      method: 'PUT',
-      token: 'admin-token',
-      body: {
-        commission_mode: 'percent',
-        commission_value: 20,
-      },
-    });
-    assert.equal(pricingUpdate.status, 200);
-
-    const reconfiguredCounts = await fetch(countsUrl);
-    assert.deepEqual(await reconfiguredCounts.json(), {
-      customer_count: 0,
-      merchant_count: 3,
-      product_count: 1,
-      product_value: 240,
-    });
-
-    const archiveMerchant = await request(
-      server,
-      'profiles/merchant',
-      {
-        method: 'PATCH',
-        token: 'admin-token',
-        body: { is_archived: true },
-      },
-    );
-    assert.equal(archiveMerchant.status, 200);
-    assert.equal(store.values.profiles.merchant.is_archived, true);
-    assert.equal(
-      store.reads.filter((path) => path === 'products').length,
-      3,
-    );
-
-    const archivedCounts = await fetch(countsUrl);
-    assert.deepEqual(await archivedCounts.json(), {
-      customer_count: 0,
-      merchant_count: 3,
-      product_count: 0,
-      product_value: 0,
-    });
-  } finally {
-    await closeServer(server);
-  }
-});
-
 test('drivers can read only their own preferences', async () => {
   const { server } = await startDatabaseApp({
     initial: {
@@ -1829,7 +1428,7 @@ test('drivers can read only their own preferences', async () => {
 });
 
 test('customer notifications accept profile and Firebase UID recipients', async () => {
-  const { server } = await startDatabaseApp({
+  const { server, store } = await startDatabaseApp({
     initial: {
       profiles: {
         'customer-1': {
@@ -1863,6 +1462,10 @@ test('customer notifications accept profile and Firebase UID recipients', async 
       'notifications',
       { token: 'customer-token' },
     );
+    store.reads.length = 0;
+    const scopedNotifications = await notificationsListRequest(server, {
+      token: 'customer-token',
+    });
     const uidRead = await request(
       server,
       'notifications/uid-recipient',
@@ -1877,6 +1480,20 @@ test('customer notifications accept profile and Firebase UID recipients', async 
       'phone-recipient',
       'uid-recipient',
     ]);
+    assert.equal(scopedNotifications.status, 200);
+    assert.deepEqual(Object.keys(scopedNotifications.body).sort(), [
+      'phone-recipient',
+      'uid-recipient',
+    ]);
+    assert.ok(
+      store.reads
+        .filter((read) => read.path === 'notifications')
+        .every((read) => read.childField != null),
+    );
+    assert.equal(
+      store.reads.some((read) => read.path === 'profiles'),
+      false,
+    );
     assert.equal(uidRead.status, 200);
     assert.equal(uidRead.body.is_read, true);
     assert.equal(uidDelete.status, 200);
@@ -2011,50 +1628,6 @@ test('notification recipients can only update their own read status', async () =
     assert.equal(deleteOwnNotification.status, 200);
     assert.equal(store.values.notifications['notification-1'], undefined);
     assert.equal(deleteOtherNotification.status, 403);
-  } finally {
-    await closeServer(server);
-  }
-});
-
-test('notification list query returns only the authenticated recipient records',
-    async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      profiles: {
-        'customer-1': {
-          id: 'customer-1',
-          role: 'customer',
-          auth_uid: 'uid-customer',
-        },
-      },
-      auth_index: {
-        'uid-customer': { profile_id: 'customer-1', role: 'customer' },
-      },
-      notifications: {
-        own: { profile_id: 'customer-1', title: 'Own' },
-        legacy: { user_id: 'uid-customer', title: 'Legacy own' },
-        other: { profile_id: 'customer-2', title: 'Other' },
-      },
-    },
-    users: { 'customer-token': customer },
-  });
-  try {
-    const response = await fetch(
-      `http://127.0.0.1:${server.address().port}/database/notifications`,
-      { headers: { Authorization: 'Bearer customer-token' } },
-    );
-    const result = await response.json();
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(Object.keys(result).sort(), ['legacy', 'own']);
-    assert.ok(store.queries.some(
-      (query) =>
-        query.path === 'notifications' && query.field === 'profile_id',
-    ));
-    assert.ok(store.queries.some(
-      (query) =>
-        query.path === 'notifications' && query.field === 'user_id',
-    ));
   } finally {
     await closeServer(server);
   }
@@ -2216,47 +1789,6 @@ test('notification actions use the authenticated recipient and preserve others',
   }
 });
 
-test('marking a notification read retries an aborted transaction', async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      profiles: {
-        'customer-1': {
-          id: 'customer-1',
-          role: 'customer',
-          auth_uid: 'uid-customer',
-        },
-      },
-      auth_index: {
-        'uid-customer': { profile_id: 'customer-1', role: 'customer' },
-      },
-      notifications: {
-        'notification-1': {
-          profile_id: 'customer-1',
-          recipient_role: 'customer',
-          is_read: false,
-        },
-      },
-    },
-    users: { 'customer-token': customer },
-    abortFirstTransaction: true,
-  });
-  try {
-    const baseUrl =
-      `http://127.0.0.1:${server.address().port}/database`;
-    const response = await fetch(
-      `${baseUrl}/notifications/notification-1/read`,
-      {
-        method: 'PATCH',
-        headers: { Authorization: 'Bearer customer-token' },
-      },
-    );
-    assert.equal(response.status, 200);
-    assert.equal(store.values.notifications['notification-1'].is_read, true);
-  } finally {
-    await closeServer(server);
-  }
-});
-
 test('public product reads hide unpublished products and private fields', async () => {
   const { server } = await startDatabaseApp({
     initial: {
@@ -2383,83 +1915,6 @@ test('customer can update their profile but cannot change protected identity fie
     assert.equal(emailUpdate.status, 403);
     assert.equal(unrelatedProfileField.status, 403);
     assert.equal(authIndexUpdate.status, 403);
-  } finally {
-    await closeServer(server);
-  }
-});
-
-test('customer profile patch recovers from an aborted write transaction', async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      profiles: {
-        'customer-1': {
-          id: 'customer-1',
-          role: 'customer',
-          auth_uid: 'uid-customer',
-          full_name: 'Customer',
-          city: 'Old city',
-        },
-      },
-    },
-    users: { 'customer-token': customer },
-    abortFirstTransaction: true,
-    abortTransactionPath: 'profiles/customer-1',
-  });
-  try {
-    const result = await request(server, 'profiles/customer-1', {
-      method: 'PATCH',
-      token: 'customer-token',
-      body: {
-        city: 'Sanaa',
-        delivery_addresses: [{ id: 'home', city: 'Sanaa' }],
-        profile_image: 'gs://bucket/private/profiles/avatar.webp',
-      },
-    });
-
-    assert.equal(result.status, 200);
-    assert.equal(store.values.profiles['customer-1'].city, 'Sanaa');
-    assert.deepEqual(
-      store.values.profiles['customer-1'].delivery_addresses,
-      [{ id: 'home', city: 'Sanaa' }],
-    );
-    assert.equal(
-      store.values.profiles['customer-1'].profile_image,
-      'gs://bucket/private/profiles/avatar.webp',
-    );
-    assert.equal(store.values.profiles['customer-1'].auth_uid, 'uid-customer');
-  } finally {
-    await closeServer(server);
-  }
-});
-
-test('profile patch rechecks ownership before recovering an aborted transaction', async () => {
-  const { server, store } = await startDatabaseApp({
-    initial: {
-      profiles: {
-        'customer-1': {
-          id: 'customer-1',
-          role: 'customer',
-          auth_uid: 'uid-customer',
-          city: 'Old city',
-        },
-      },
-    },
-    users: { 'customer-token': customer },
-    abortFirstTransaction: true,
-    abortTransactionPath: 'profiles/customer-1',
-    authUidOnTransactionAbort: 'uid-other',
-  });
-  try {
-    const result = await request(server, 'profiles/customer-1', {
-      method: 'PATCH',
-      token: 'customer-token',
-      body: { city: 'Sanaa' },
-    });
-
-    assert.equal(result.status, 403);
-    assert.equal(result.body.error_code, 'forbidden');
-    assert.equal(store.values.profiles['customer-1'].city, 'Old city');
-    assert.equal(store.values.profiles['customer-1'].auth_uid, 'uid-other');
   } finally {
     await closeServer(server);
   }
@@ -3188,14 +2643,8 @@ test('merchant product updates reject negative stock', async () => {
 
 test('checkout creates a server-priced order and customer mirror atomically',
   async () => {
-    const initial = checkoutDatabase();
-    initial.profiles['admin-1'] = {
-      id: 'admin-1',
-      role: 'admin',
-      full_name: 'Admin',
-    };
     const { server, store } = await startDatabaseApp({
-      initial,
+      initial: checkoutDatabase(),
       users: { 'customer-token': customer },
     });
     try {
@@ -3223,27 +2672,6 @@ test('checkout creates a server-priced order and customer mirror atomically',
           .profile_id,
         'customer-1',
       );
-      const safeOrderId = result.body.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-      assert.equal(
-        store.values.notifications[
-          `profile-admin-1-order-${safeOrderId}-created`
-        ].recipient_role,
-        'admin',
-      );
-      assert.equal(
-        store.reads.filter((path) => path === 'products').length,
-        0,
-      );
-      assert.equal(
-        store.queries.filter((query) => query.path === 'profiles').length,
-        3,
-      );
-      assert.equal(
-        store.reads.filter((path) => path === 'profiles').length,
-        3,
-      );
-      assert.ok(store.reads.includes('products/product-1'));
-      assert.ok(store.reads.includes('profiles/merchant-1'));
     } finally {
       await closeServer(server);
     }
@@ -3412,80 +2840,6 @@ test('payment proof submission updates the proof and order atomically', async ()
     }
   }
 });
-
-test('product image maintenance is admin-only and validates batch requests',
-  async () => {
-    let migrationArguments;
-    const { server } = await startDatabaseApp({
-      initial: {
-        auth_index: {
-          'admin-uid': { profile_id: 'admin-profile' },
-          'customer-uid': { profile_id: 'customer-profile' },
-        },
-        profiles: {
-          'admin-profile': {
-            id: 'admin-profile',
-            auth_uid: 'admin-uid',
-            role: 'admin',
-          },
-          'customer-profile': {
-            id: 'customer-profile',
-            auth_uid: 'customer-uid',
-            role: 'customer',
-          },
-        },
-      },
-      users: {
-        'admin-token': {
-          uid: 'admin-uid',
-          profile_id: 'admin-profile',
-          role: 'admin',
-        },
-        'customer-token': {
-          uid: 'customer-uid',
-          profile_id: 'customer-profile',
-          role: 'customer',
-        },
-      },
-      runProductImageMigrationBatch: async (options) => {
-        migrationArguments = options;
-        return {
-          dry_run: options.dryRun,
-          scanned_products: 10,
-          legacy_images_found: 2,
-          migrated_products: 0,
-          failures: 0,
-          failed_products: [],
-          next_cursor: 'product-10',
-          done: false,
-        };
-      },
-    });
-
-    try {
-      const preview = await productImageMaintenanceRequest(server, {
-        body: { dry_run: true, cursor: 'product-0' },
-      });
-      assert.equal(preview.status, 200);
-      assert.equal(preview.body.success, true);
-      assert.equal(preview.body.legacy_images_found, 2);
-      assert.equal(migrationArguments.cursor, 'product-0');
-      assert.equal(migrationArguments.dryRun, true);
-
-      const forbidden = await productImageMaintenanceRequest(server, {
-        token: 'customer-token',
-      });
-      assert.equal(forbidden.status, 403);
-
-      const invalid = await productImageMaintenanceRequest(server, {
-        body: { dry_run: 'false' },
-      });
-      assert.equal(invalid.status, 400);
-    } finally {
-      await closeServer(server);
-    }
-  },
-);
 
 test('payment proof submission rejects untrusted images and orders', async () => {
   const initial = checkoutDatabase();

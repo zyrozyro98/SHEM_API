@@ -1,6 +1,5 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
 const express = require('express');
 
 const mediaModulePath = require.resolve('../routes/media');
@@ -126,131 +125,6 @@ async function postMedia({
       storageBucketNames,
       storageFilePaths,
       storageFileMetadata,
-    };
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-    delete require.cache[mediaModulePath];
-    require.cache[nodeFetchPath].exports = originalNodeFetch;
-    for (const [key, value] of Object.entries(originalEnvironment)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-  }
-}
-
-async function replaceProfileImageRequest({
-  oldImageUrl,
-  oldImageSha256,
-  newImageUrl,
-  currentImageUrl = oldImageUrl,
-  uid = 'user-1',
-}) {
-  const environmentKeys = [
-    'GITHUB_TOKEN',
-    'GITHUB_REPOSITORY',
-    'GITHUB_BRANCH',
-    'GITHUB_STOREFRONTS_DIRECTORY',
-    'FIREBASE_STORAGE_BUCKET',
-    'MEDIA_ALLOW_LOCAL_UPLOADS',
-    'NODE_ENV',
-  ];
-  const originalEnvironment = Object.fromEntries(
-    environmentKeys.map((key) => [key, process.env[key]]),
-  );
-  const githubRequests = [];
-  const deletedStorageFiles = [];
-  let profile = {
-    id: 'profile-1',
-    auth_uid: uid,
-    role: 'merchant',
-    profile_image: currentImageUrl,
-  };
-  process.env.GITHUB_TOKEN = 'test-github-token';
-  process.env.GITHUB_REPOSITORY = 'owner/repository';
-  process.env.GITHUB_BRANCH = 'main';
-  process.env.GITHUB_STOREFRONTS_DIRECTORY = 'assets/storefronts';
-  process.env.FIREBASE_STORAGE_BUCKET = 'test-media-bucket';
-  process.env.MEDIA_ALLOW_LOCAL_UPLOADS = 'false';
-  process.env.NODE_ENV = 'test';
-
-  require.cache[nodeFetchPath].exports = async (url, options = {}) => {
-    githubRequests.push({ url: String(url), options });
-    const body = options.method === 'DELETE' ? { commit: { sha: 'deleted' } } : {
-      sha: 'old-file-sha',
-    };
-    return new Response(JSON.stringify(body), { status: 200 });
-  };
-  delete require.cache[mediaModulePath];
-
-  const app = express();
-  app.use(express.json({ limit: '10mb' }));
-  app.use('/media', require(mediaModulePath).createMediaRouter({
-    verifyIdToken: async (token) => {
-      if (token !== validIdToken) throw new Error('Invalid token');
-      return { uid, profile_id: 'profile-1' };
-    },
-    database: () => ({
-      ref: (path) => ({
-        once: async () => ({
-          val: () => path === `auth_index/${uid}`
-            ? { profile_id: 'profile-1' }
-            : { ...profile },
-        }),
-        transaction: async (update) => {
-          const next = update({ ...profile });
-          if (next === undefined) {
-            return {
-              committed: false,
-              snapshot: { val: () => ({ ...profile }) },
-            };
-          }
-          profile = { ...next };
-          return {
-            committed: true,
-            snapshot: { val: () => ({ ...profile }) },
-          };
-        },
-      }),
-    }),
-    storage: () => ({
-      app: { options: { projectId: 'test-project' } },
-      bucket: (bucketName) => ({
-        file: (path) => ({
-          delete: async (options) => {
-            deletedStorageFiles.push({ bucketName, path, options });
-          },
-        }),
-      }),
-    }),
-  }));
-  const server = app.listen(0);
-  await new Promise((resolve) => server.once('listening', resolve));
-
-  try {
-    const response = await fetch(
-      `http://127.0.0.1:${server.address().port}/media/profile-image/replace`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${validIdToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          old_image_url: oldImageUrl,
-          old_image_sha256: oldImageSha256,
-          new_image_url: newImageUrl,
-        }),
-      },
-    );
-    return {
-      status: response.status,
-      body: await response.json(),
-      profile,
-      deletedStorageFiles,
-      githubRequests,
     };
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -632,36 +506,6 @@ test('session refresh waits for the Firebase value before starting its transacti
   assert.equal(listener, null);
 });
 
-test('media profile resolution uses auth index instead of scanning profiles', async () => {
-  const reads = [];
-  const values = {
-    'auth_index/user-1': { profile_id: 'profile-1' },
-    'profiles/profile-1': {
-      id: 'profile-1',
-      role: 'customer',
-      auth_uid: 'user-1',
-    },
-  };
-  const dependencies = require(mediaModulePath).createFirebaseDependencies({
-    database: () => ({
-      ref: (path) => ({
-        once: async () => {
-          reads.push(path);
-          return { val: () => values[path] ?? null };
-        },
-      }),
-    }),
-  });
-
-  const result = await dependencies.resolveProfileByUid('user-1');
-
-  assert.equal(result.profileId, 'profile-1');
-  assert.deepEqual(reads, [
-    'auth_index/user-1',
-    'profiles/profile-1',
-  ]);
-});
-
 test('removing a saved account revokes its matching server session', async () => {
   const result = await postSwitchSession({
     path: '/switch-sessions/revoke',
@@ -973,113 +817,168 @@ test('media upload stores wallet logos in private storage', async () => {
   assert.match(result.body.url, /^gs:\/\/test-private-media\/private\/wallets\/user-1\/.+\.jpg$/);
 });
 
-test('profile image replacement deletes the previous private image', async () => {
-  const result = await replaceProfileImageRequest({
-    oldImageUrl:
-      'gs://test-media-bucket/private/profiles/user-1/old.webp',
-    newImageUrl:
-      'gs://test-media-bucket/private/profiles/user-1/new.webp',
-  });
+async function postProfileImageReplace({
+  oldImageUrl,
+  newImageUrl,
+  currentImageUrl = oldImageUrl,
+  oldImageDigest,
+  role = 'customer',
+}) {
+  const originalEnvironment = {
+    FIREBASE_STORAGE_BUCKET: process.env.FIREBASE_STORAGE_BUCKET,
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_BRANCH: process.env.GITHUB_BRANCH,
+    GITHUB_STOREFRONTS_DIRECTORY: process.env.GITHUB_STOREFRONTS_DIRECTORY,
+  };
+  const firebaseUser = {
+    uid: 'user-1',
+    profile_id: 'profile-1',
+  };
+  const profile = {
+    id: 'profile-1',
+    auth_uid: 'user-1',
+    role,
+    profile_image: currentImageUrl,
+  };
+  const deletedPaths = [];
+  process.env.FIREBASE_STORAGE_BUCKET = 'test-private-media';
+  process.env.GITHUB_REPOSITORY = 'owner/repository';
+  process.env.GITHUB_BRANCH = 'main';
+  process.env.GITHUB_STOREFRONTS_DIRECTORY = 'assets/storefronts';
+  delete require.cache[mediaModulePath];
+
+  const app = express();
+  app.use(express.json());
+  app.use('/media', require(mediaModulePath).createMediaRouter({
+    verifyIdToken: async () => firebaseUser,
+    database: () => ({
+      ref: (path) => ({
+        once: async () => ({
+          val: () => path === 'auth_index/user-1'
+            ? { profile_id: 'profile-1' }
+            : profile,
+        }),
+        transaction: async (update) => {
+          const updatedProfile = update(profile);
+          if (updatedProfile === undefined) {
+            return { committed: false, snapshot: { val: () => profile } };
+          }
+          Object.assign(profile, updatedProfile);
+          return { committed: true, snapshot: { val: () => profile } };
+        },
+      }),
+    }),
+    storage: () => ({
+      app: { options: { projectId: 'test-project' } },
+      bucket: () => ({
+        file: (path) => ({
+          exists: async () => [true],
+          delete: async () => deletedPaths.push(path),
+        }),
+      }),
+    }),
+  }));
+  const server = app.listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/media/profile-image/replace`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${validIdToken}`,
+        },
+        body: JSON.stringify({
+          old_image_url: oldImageUrl,
+          old_image_sha256: oldImageDigest,
+          new_image_url: newImageUrl,
+        }),
+      },
+    );
+    return {
+      status: response.status,
+      body: await response.json(),
+      profile,
+      deletedPaths,
+    };
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    delete require.cache[mediaModulePath];
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+test('profile image replacement updates the owner profile and deletes its previous image', async () => {
+  const oldImageUrl =
+    'gs://test-private-media/private/profiles/user-1/old.jpg';
+  const newImageUrl =
+    'gs://test-private-media/private/profiles/user-1/new.webp';
+
+  const result = await postProfileImageReplace({ oldImageUrl, newImageUrl });
 
   assert.equal(result.status, 200);
   assert.equal(result.body.profile_image_updated, true);
   assert.equal(result.body.old_image_deleted, true);
-  assert.equal(
-    result.profile.profile_image,
-    'gs://test-media-bucket/private/profiles/user-1/new.webp',
-  );
-  assert.deepEqual(result.deletedStorageFiles, [{
-    bucketName: 'test-media-bucket',
-    path: 'private/profiles/user-1/old.webp',
-    options: { ignoreNotFound: true },
-  }]);
+  assert.equal(result.profile.profile_image, newImageUrl);
+  assert.deepEqual(result.deletedPaths, [
+    'private/profiles/user-1/old.jpg',
+  ]);
 });
 
-test('profile image replacement accepts a digest for a legacy Base64 image', async () => {
-  const oldImage = `data:image/jpeg;base64,${'A'.repeat(5000)}`;
-  const result = await replaceProfileImageRequest({
+test('profile image replacement rejects stale images and foreign storage keys', async () => {
+  const oldImageUrl =
+    'gs://test-private-media/private/profiles/user-1/old.jpg';
+  const newImageUrl =
+    'gs://test-private-media/private/profiles/user-1/new.webp';
+  const staleImage = await postProfileImageReplace({
+    oldImageUrl,
+    newImageUrl,
+    currentImageUrl: 'gs://test-private-media/private/profiles/user-1/current.jpg',
+  });
+  assert.equal(staleImage.status, 409);
+  assert.equal(staleImage.body.error_code, 'profile_image_changed');
+  assert.equal(staleImage.deletedPaths.length, 0);
+
+  const foreignImage = await postProfileImageReplace({
+    oldImageUrl,
+    newImageUrl: 'gs://test-private-media/private/profiles/other-user/new.webp',
+  });
+  assert.equal(foreignImage.status, 400);
+  assert.equal(foreignImage.body.error_code, 'invalid_profile_image');
+  assert.equal(foreignImage.profile.profile_image, oldImageUrl);
+});
+
+test('profile image replacement supports large legacy images and owned merchant images', async () => {
+  const legacyImage = `data:image/png;base64,${'a'.repeat(5000)}`;
+  const legacyDigest = require('crypto').createHash('sha256')
+    .update(legacyImage)
+    .digest('hex');
+  const legacyImageResult = await postProfileImageReplace({
     oldImageUrl: null,
-    oldImageSha256: crypto.createHash('sha256').update(oldImage).digest('hex'),
-    currentImageUrl: oldImage,
-    newImageUrl:
-      'gs://test-media-bucket/private/profiles/user-1/new.webp',
+    currentImageUrl: legacyImage,
+    oldImageDigest: legacyDigest,
+    newImageUrl: 'gs://test-private-media/private/profiles/user-1/new.webp',
   });
+  assert.equal(legacyImageResult.status, 200);
+  assert.equal(legacyImageResult.body.profile_image_updated, true);
 
-  assert.equal(result.status, 200);
-  assert.equal(result.body.profile_image_updated, true);
-  assert.equal(result.body.old_image_deleted, true);
-  assert.equal(
-    result.profile.profile_image,
-    'gs://test-media-bucket/private/profiles/user-1/new.webp',
-  );
-  assert.deepEqual(result.deletedStorageFiles, []);
-});
-
-test('profile image replacement supports existing clients with large Base64 images', async () => {
-  const oldImage = `data:image/jpeg;base64,${'A'.repeat(160000)}`;
-  const result = await replaceProfileImageRequest({
-    oldImageUrl: oldImage,
-    newImageUrl:
-      'gs://test-media-bucket/private/profiles/user-1/new.webp',
-  });
-
-  assert.equal(result.status, 200);
-  assert.equal(result.body.profile_image_updated, true);
-  assert.equal(result.body.old_image_deleted, true);
-  assert.equal(
-    result.profile.profile_image,
-    'gs://test-media-bucket/private/profiles/user-1/new.webp',
-  );
-  assert.deepEqual(result.deletedStorageFiles, []);
-});
-
-test('profile image replacement rejects a stale legacy-image digest', async () => {
-  const oldImage = `data:image/jpeg;base64,${'A'.repeat(5000)}`;
-  const result = await replaceProfileImageRequest({
+  const merchantImage = await postProfileImageReplace({
     oldImageUrl: null,
-    oldImageSha256: crypto.createHash('sha256').update('stale image').digest('hex'),
-    currentImageUrl: oldImage,
+    currentImageUrl: null,
     newImageUrl:
-      'gs://test-media-bucket/private/profiles/user-1/new.webp',
+      'https://raw.githubusercontent.com/owner/repository/main/assets/storefronts/store.webp',
+    role: 'merchant',
   });
-
-  assert.equal(result.status, 409);
-  assert.equal(result.body.error_code, 'profile_image_changed');
-  assert.equal(result.profile.profile_image, oldImage);
-  assert.deepEqual(result.deletedStorageFiles, []);
-});
-
-test('profile image replacement removes an owned storefront image from GitHub', async () => {
-  const result = await replaceProfileImageRequest({
-    oldImageUrl:
-      'https://raw.githubusercontent.com/owner/repository/main/assets/storefronts/old.webp',
-    newImageUrl:
-      'https://raw.githubusercontent.com/owner/repository/main/assets/storefronts/new.webp',
-  });
-
-  assert.equal(result.status, 200);
-  assert.equal(result.body.old_image_deleted, true);
-  assert.equal(result.githubRequests.length, 2);
-  assert.match(result.githubRequests[0].url, /contents\/assets\/storefronts\/old\.webp\?ref=main$/);
-  assert.equal(result.githubRequests[1].options.method, 'DELETE');
-  assert.equal(
-    JSON.parse(result.githubRequests[1].options.body).sha,
-    'old-file-sha',
-  );
-});
-
-test('profile image replacement rejects an image owned by another user', async () => {
-  const result = await replaceProfileImageRequest({
-    oldImageUrl:
-      'gs://test-media-bucket/private/profiles/user-1/old.webp',
-    newImageUrl:
-      'gs://test-media-bucket/private/profiles/other-user/new.webp',
-  });
-
-  assert.equal(result.status, 400);
-  assert.equal(
-    result.profile.profile_image,
-    'gs://test-media-bucket/private/profiles/user-1/old.webp',
-  );
-  assert.equal(result.deletedStorageFiles.length, 0);
+  assert.equal(merchantImage.status, 200);
+  assert.equal(merchantImage.body.profile_image_updated, true);
+  assert.equal(merchantImage.profile.profile_image,
+    'https://raw.githubusercontent.com/owner/repository/main/assets/storefronts/store.webp');
 });

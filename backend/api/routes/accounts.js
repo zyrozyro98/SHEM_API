@@ -6,13 +6,6 @@ const {
   getFirebaseStorage,
 } = require('../services/firebase_admin');
 const { normalizePhone, passwordMatches } = require('../services/auth_utils');
-const {
-  getMarketplaceProfileCounts,
-  updateMarketplaceProfileCounts,
-} = require('../services/marketplace_profile_counts');
-const {
-  rebuildMarketplaceProductSummary,
-} = require('../services/marketplace_product_summary');
 
 const terminalCustomerStatuses = new Set(['delivered', 'cancelled']);
 const terminalMerchantStatuses = new Set([
@@ -162,21 +155,13 @@ function hasActiveDriverOrder(orders, driverIds, driverPhone) {
 
 function createFirebaseDependencies() {
   return {
+    verifyIdToken: (token) =>
+      getFirebaseAuth().verifyIdToken(token),
     read: async (path) => {
       const snapshot = await getFirebaseDatabase().ref(path).once('value');
       return snapshot.val() ?? {};
     },
     update: (updates) => getFirebaseDatabase().ref().update(updates),
-    ensureMarketplaceProfileCounts: () =>
-      getMarketplaceProfileCounts(getFirebaseDatabase()),
-    updateMarketplaceProfileCounts: (before, after) =>
-      updateMarketplaceProfileCounts(
-        getFirebaseDatabase(),
-        before,
-        after,
-      ),
-    rebuildMarketplaceProductSummary: () =>
-      rebuildMarketplaceProductSummary(getFirebaseDatabase()),
     deleteAuthUser: (uid) => getFirebaseAuth().deleteUser(uid),
     deleteAccountMedia: async ({ profileId, profileIdAlias, uid }) => {
       const bucket = getFirebaseStorage().bucket();
@@ -202,12 +187,9 @@ function createFirebaseDependencies() {
 function createAccountsRouter(dependencies = createFirebaseDependencies()) {
   const router = express.Router();
   const {
+    verifyIdToken,
     read,
     update,
-    ensureMarketplaceProfileCounts = async () => {},
-    updateMarketplaceProfileCounts: updateCounts = async () => {},
-    rebuildMarketplaceProductSummary: rebuildProductSummary =
-      async () => {},
     deleteAuthUser,
     deleteAccountMedia = async () => {},
     submitDeletionRequest,
@@ -298,6 +280,26 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
     if (!profileId || !requesterPhone || !requesterPassword.trim()) {
       return res.status(400).json({ error_code: 'invalid_request' });
     }
+    const authorization = req.headers.authorization ?? '';
+    const bearer = /^Bearer\s+(.+)$/i.exec(authorization);
+    if (!bearer) {
+      return res.status(401).json({ error_code: 'authentication_required' });
+    }
+    let authenticatedUid = '';
+    try {
+      if (typeof verifyIdToken !== 'function') {
+        return res.status(503).json({
+          error_code: 'account_deletion_not_configured',
+        });
+      }
+      const authenticatedUser = await verifyIdToken(bearer[1]);
+      authenticatedUid = String(authenticatedUser?.uid ?? '').trim();
+      if (!authenticatedUid) {
+        return res.status(401).json({ error_code: 'invalid_authentication' });
+      }
+    } catch (_) {
+      return res.status(401).json({ error_code: 'invalid_authentication' });
+    }
     const attemptKey = `${req.ip}:${requesterPhone}`;
     const now = Date.now();
     const previousAttempts = failedReauthentication.get(attemptKey);
@@ -344,6 +346,16 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
       const targetRole = normalizeRole(target);
       const isAdmin = requesterRole === 'admin';
       const isSelf = requesterEntry[0] === targetKey;
+      const requesterUid = String(
+        requester.auth_uid ?? requester.authUid ?? '',
+      ).trim();
+      const authenticatedIdentityMatches =
+        !requesterUid ||
+        requesterUid === authenticatedUid;
+      if (!authenticatedIdentityMatches &&
+          authenticatedUid !== requesterEntry[0]) {
+        return res.status(403).json({ error_code: 'forbidden' });
+      }
 
       if (!isAdmin && (!isSelf ||
           !['customer', 'merchant', 'driver'].includes(requesterRole))) {
@@ -452,7 +464,6 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
       const updates = {
         [`profiles/${targetKey}`]: null,
       };
-      let productSummaryChanged = false;
       const restoreUpdates = {
         [`profiles/${targetKey}`]: target,
       };
@@ -567,7 +578,6 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           if (!new Set([targetKey, String(target.id ?? '')]).has(ownerId)) {
             continue;
           }
-          productSummaryChanged = true;
           updates[`products/${key}/available`] = false;
           updates[`products/${key}/requested_available`] = false;
           updates[`products/${key}/is_archived`] = true;
@@ -591,7 +601,6 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
           uid: authUid,
         });
       }
-      await ensureMarketplaceProfileCounts();
       await update(updates);
       if (authUid) {
         try {
@@ -602,10 +611,6 @@ function createAccountsRouter(dependencies = createFirebaseDependencies()) {
             throw error;
           }
         }
-      }
-      await updateCounts(target, null);
-      if (productSummaryChanged) {
-        await rebuildProductSummary();
       }
 
       return res.json({ success: true });

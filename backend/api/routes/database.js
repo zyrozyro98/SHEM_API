@@ -4,21 +4,7 @@ const {
   getFirebaseAuth,
   getFirebaseDatabase,
 } = require('../services/firebase_admin');
-const {
-  migrateProductImageBatch,
-} = require('../scripts/migrate_product_images');
 const { getVisiblePromotions } = require('./promotions');
-const {
-  getMarketplaceProfileCounts,
-  rebuildMarketplaceProfileCounts,
-  updateMarketplaceProfileCounts,
-} = require('../services/marketplace_profile_counts');
-const {
-  affectsMarketplaceProductSummaryField,
-  getMarketplaceProductSummary,
-  rebuildMarketplaceProductSummary,
-  updateMarketplaceProductSummary,
-} = require('../services/marketplace_product_summary');
 
 async function updateMerchantSearchRecords(oldProfileId, newProfileId) {
   if (!process.env.DATABASE_URL) return [];
@@ -424,23 +410,6 @@ function publicProfile(profile) {
       .filter((key) => Object.prototype.hasOwnProperty.call(profile, key))
       .map((key) => [key, profile[key]]),
   );
-}
-
-function publicMerchantSummary(profile, profileId) {
-  if (!profile || typeof profile !== 'object' ||
-      String(profile.role ?? '').toLowerCase() !== 'merchant') {
-    return null;
-  }
-  if (profile.is_archived === true) {
-    return { id: profileId, is_archived: true };
-  }
-  if (profile.is_verified !== true) return null;
-  return {
-    id: profileId,
-    shop_name: String(profile.shop_name ?? ''),
-    full_name: String(profile.full_name ?? ''),
-    is_archived: false,
-  };
 }
 
 function dispatcherProfiles(profiles, orders, caller) {
@@ -1757,58 +1726,21 @@ async function buildCheckoutOrder({ db, caller, body }) {
     throw new CheckoutError(400, 'invalid_checkout_request');
   }
 
-  const checkoutProductIds = [];
-  const seenProductIds = new Set();
-  for (const requested of body.items) {
-    if (!requested || typeof requested !== 'object') {
-      throw new CheckoutError(400, 'invalid_checkout_item');
-    }
-    const productId = String(requested.product_id ?? '').trim();
-    const quantity = requested.quantity;
-    if (
-      !productId ||
-      normalizePath(`products/${productId}`) !== `products/${productId}` ||
-      seenProductIds.has(productId) ||
-      !Number.isInteger(quantity) ||
-      quantity < 1 ||
-      quantity > 100
-    ) {
-      throw new CheckoutError(400, 'invalid_checkout_item');
-    }
-    seenProductIds.add(productId);
-    checkoutProductIds.push(productId);
-  }
-
-  const [customerSnapshot, productSnapshots,
+  const [customerSnapshot, productsSnapshot, profilesSnapshot,
     pricingSnapshot, currenciesSnapshot, walletsSnapshot] = await Promise.all([
     db.ref(`profiles/${caller.profileId}`).once('value'),
-    Promise.all(checkoutProductIds.map((productId) =>
-      db.ref(`products/${productId}`).once('value')
-    )),
+    db.ref('products').once('value'),
+    db.ref('profiles').once('value'),
     db.ref('settings/pricing').once('value'),
     db.ref('settings/currencies').once('value'),
     db.ref('settings/payment_wallets').once('value'),
   ]);
   const customer = customerSnapshot.val();
-  const products = Object.fromEntries(checkoutProductIds.map(
-    (productId, index) => [productId, productSnapshots[index].val()],
-  ));
+  const products = productsSnapshot.val() ?? {};
+  const profiles = profilesSnapshot.val() ?? {};
   const config = pricingSnapshot.val() ?? {};
   const currencies = currenciesSnapshot.val() ?? {};
   const paymentWallets = walletsSnapshot.val() ?? {};
-  const merchantProfileIds = [...new Set(Object.values(products)
-    .map((product) => String(
-      product?.merchant_id ?? product?.merchantId ?? '',
-    ).trim())
-    .filter(Boolean))];
-  const merchantProfileSnapshots = await Promise.all(
-    merchantProfileIds.map((profileId) =>
-      db.ref(`profiles/${profileId}`).once('value')
-    ),
-  );
-  const profiles = Object.fromEntries(merchantProfileIds.map(
-    (profileId, index) => [profileId, merchantProfileSnapshots[index].val()],
-  ));
   if (!customer || String(customer.role ?? '') !== 'customer') {
     throw new CheckoutError(403, 'customer_profile_required');
   }
@@ -1848,9 +1780,24 @@ async function buildCheckoutOrder({ db, caller, body }) {
   currencyByCode.set('YER', { code: 'YER', rate: 1, symbol: 'ر.ي' });
 
   const pricingItems = [];
+  const seenProducts = new Set();
   for (const requested of body.items) {
+    if (!requested || typeof requested !== 'object') {
+      throw new CheckoutError(400, 'invalid_checkout_item');
+    }
     const productId = String(requested.product_id ?? '').trim();
     const quantity = requested.quantity;
+    if (
+      !productId ||
+      normalizePath(`products/${productId}`) !== `products/${productId}` ||
+      seenProducts.has(productId) ||
+      !Number.isInteger(quantity) ||
+      quantity < 1 ||
+      quantity > 100
+    ) {
+      throw new CheckoutError(400, 'invalid_checkout_item');
+    }
+    seenProducts.add(productId);
     const product = products[productId];
     if (
       !product ||
@@ -2104,15 +2051,6 @@ async function buildCheckoutOrder({ db, caller, body }) {
     throw new CheckoutError(409, 'checkout_price_changed');
   }
 
-  const staffProfileSnapshots = await Promise.all(
-    ['admin', 'manager', 'central_dispatcher'].map((role) =>
-      db.ref('profiles').orderByChild('role').equalTo(role).once('value')
-    ),
-  );
-  const staffProfiles = staffProfileSnapshots.flatMap((snapshot) =>
-    Object.entries(snapshot.val() ?? {})
-  );
-
   const orderNumber = String(crypto.randomInt(100000, 1000000));
   const orderId = `order-${Date.now()}-${orderNumber}`;
   const createdAt = new Date().toISOString();
@@ -2143,7 +2081,7 @@ async function buildCheckoutOrder({ db, caller, body }) {
   for (const merchantId of merchantIds) {
     recipients.set(merchantId, 'merchant');
   }
-  for (const [id, profile] of staffProfiles) {
+  for (const [id, profile] of Object.entries(profiles)) {
     const profileId = String(profile?.id ?? id).trim();
     const role = String(profile?.role ?? '').trim();
     if (profileId && ['admin', 'manager', 'central_dispatcher'].includes(role)) {
@@ -2186,7 +2124,6 @@ async function buildCheckoutOrder({ db, caller, body }) {
 function createDatabaseRouter({
   database = getFirebaseDatabase,
   verifyIdToken = (token) => getFirebaseAuth().verifyIdToken(token),
-  runProductImageMigrationBatch = migrateProductImageBatch,
   updateMerchantSearchReferences = updateMerchantSearchRecords,
   restoreMerchantSearchReferences = restoreMerchantSearchRecords,
 } = {}) {
@@ -2209,20 +2146,19 @@ function createDatabaseRouter({
     const authIndex = authIndexSnapshot.val() ?? {};
     const claimedProfileId = String(token.profile_id ?? '').trim();
     const indexedProfileId = String(authIndex.profile_id ?? '').trim();
-    const otpSignupExpiresAtMs = Number(token.otp_signup_expires_at_ms);
-    const otpSignup = token.otp_signup === true &&
-      token.otp_verified === true &&
-      Number.isFinite(otpSignupExpiresAtMs) &&
-      otpSignupExpiresAtMs > Date.now();
     let profileId = '';
     let profile = null;
-    const candidateProfileIds = [
-      ...new Set([indexedProfileId, claimedProfileId, token.uid].filter(Boolean)),
+    const preferredProfileIds = [
+      ...new Set([indexedProfileId, claimedProfileId].filter(Boolean)),
     ];
-    for (const candidateId of candidateProfileIds) {
-      const candidate = (await database()
-        .ref(`profiles/${candidateId}`)
-        .once('value')).val();
+    const preferredProfiles = await Promise.all(
+      preferredProfileIds.map(async (candidateId) => ({
+        candidateId,
+        profile: (await database()
+          .ref(`profiles/${candidateId}`).once('value')).val(),
+      })),
+    );
+    for (const { candidateId, profile: candidate } of preferredProfiles) {
       if (!candidate) continue;
       const linkedUid = String(
         candidate.auth_uid ?? candidate.authUid ?? '',
@@ -2241,40 +2177,32 @@ function createDatabaseRouter({
     }
 
     if (!profile) {
-      const profileSnapshots = await Promise.all(
-        ['auth_uid', 'authUid'].map((field) =>
-          database().ref('profiles').orderByChild(field)
-            .equalTo(token.uid).once('value')
-        ),
+      const profilesByAuthUid = await Promise.all(
+        ['auth_uid', 'authUid'].map(async (field) => {
+          const snapshot = await database()
+            .ref('profiles')
+            .orderByChild(field)
+            .equalTo(token.uid)
+            .limitToFirst(1)
+            .once('value');
+          return snapshot.val();
+        }),
       );
-      for (const profilesSnapshot of profileSnapshots) {
-        const profiles = profilesSnapshot.val();
-        if (!profiles || typeof profiles !== 'object') continue;
-        for (const [candidateId, candidate] of Object.entries(profiles)) {
-          const linkedUid = String(
-            candidate?.auth_uid ?? candidate?.authUid ?? '',
-          ).trim();
-          if (linkedUid === token.uid) {
-            profileId = candidateId;
-            profile = candidate;
-            try {
-              await database().ref(`auth_index/${token.uid}`)
-                .update({ profile_id: profileId });
-            } catch (error) {
-              console.error(
-                'Auth profile index repair failed:',
-                error.code ?? error.message,
-              );
-            }
-            break;
-          }
+      for (const matches of profilesByAuthUid) {
+        if (!matches || typeof matches !== 'object') continue;
+        const [candidateId, candidate] = Object.entries(matches)[0] ?? [];
+        if (candidateId && candidate) {
+          profileId = candidateId;
+          profile = candidate;
+          break;
         }
-        if (profile) break;
       }
     }
     if (!profile) {
       profileId = claimedProfileId || indexedProfileId || token.uid;
-      profile = (await database()
+      profile = preferredProfiles.find(
+        (candidate) => candidate.candidateId === profileId,
+      )?.profile ?? (await database()
         .ref(`profiles/${profileId}`).once('value')).val();
     }
     let role = claimedRole;
@@ -2298,7 +2226,7 @@ function createDatabaseRouter({
       (
         token.uid !== profileId &&
         !(
-          otpSignup &&
+          token.otp_signup === true &&
           role === 'customer' &&
           /^\d{12}$/.test(claimedProfileId)
         )
@@ -2315,58 +2243,12 @@ function createDatabaseRouter({
       profileName: String(profile?.full_name ?? profile?.name ?? '').trim(),
       emailVerified: token.email_verified === true,
       email: token.email,
-      otpSignup,
+      otpSignup: token.otp_signup === true,
       googleProvider: token.firebase?.sign_in_provider === 'google.com' ||
         (Array.isArray(token.firebase?.identities?.['google.com']) &&
           token.firebase.identities['google.com'].length > 0),
     };
   }
-
-  router.post('/maintenance/product-images', async (req, res) => {
-    let caller;
-    try {
-      caller = await getCaller(req);
-    } catch (error) {
-      console.error('Product image maintenance authentication failed:',
-        error.code ?? 'unknown');
-      return res.status(401).json({ error_code: 'invalid_authentication' });
-    }
-    if (!caller) {
-      return res.status(401).json({
-        error_code: 'authentication_required',
-      });
-    }
-    if (caller.role !== 'admin') {
-      return res.status(403).json({ error_code: 'admin_only' });
-    }
-
-    const dryRun = req.body?.dry_run;
-    const rawCursor = req.body?.cursor;
-    if (typeof dryRun !== 'boolean' ||
-        (rawCursor != null &&
-          (typeof rawCursor !== 'string' || rawCursor.length > 768))) {
-      return res.status(400).json({ error_code: 'invalid_migration_request' });
-    }
-
-    try {
-      const batch = await runProductImageMigrationBatch({
-        cursor: rawCursor || null,
-        dryRun,
-        database: database(),
-      });
-      return res.json({ success: true, ...batch });
-    } catch (error) {
-      console.error('Product image maintenance batch failed:',
-        error.code ?? 'unknown');
-      const unavailable = error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED' ||
-        error.code === 'IMAGE_MIGRATION_NOT_CONFIGURED';
-      return res.status(unavailable ? 503 : 500).json({
-        error_code: unavailable
-          ? 'product_image_maintenance_unavailable'
-          : 'product_image_maintenance_failed',
-      });
-    }
-  });
 
   router.post('/phone-change', async (req, res) => {
     let caller;
@@ -2444,7 +2326,6 @@ function createDatabaseRouter({
       }
 
       const roots = phoneMigrationRoots[caller.role];
-      await getMarketplaceProfileCounts(db);
       const snapshots = await Promise.all(
         roots.map((root) => db.ref(root).once('value')),
       );
@@ -2668,15 +2549,6 @@ function createDatabaseRouter({
       };
       await db.ref().update(updates);
       migrationCommitted = true;
-      const profileCountChanges = sourceProfileIds.map((profileId) => [
-        profiles[profileId],
-        null,
-      ]);
-      profileCountChanges.push([null, migratedProfile]);
-      await updateMarketplaceProfileCounts(db, profileCountChanges);
-      if (caller.role === 'merchant') {
-        await rebuildMarketplaceProductSummary(db);
-      }
       return res.json({
         success: true,
         profile: migratedProfile,
@@ -3001,9 +2873,6 @@ function createDatabaseRouter({
         await db.ref().update(updates);
       }
       transferCommitted = true;
-      if (transferredCounts.products > 0) {
-        await rebuildMarketplaceProductSummary(db);
-      }
       const totalTransferred = Object.values(transferredCounts)
         .reduce((total, count) => total + count, 0);
       return res.json({
@@ -3827,62 +3696,6 @@ function createDatabaseRouter({
     }
   });
 
-  router.get('/public-marketplace-counts', async (_req, res) => {
-    try {
-      const db = database();
-      const [counts, productSummary] = await Promise.all([
-        getMarketplaceProfileCounts(db),
-        getMarketplaceProductSummary(db),
-      ]);
-      return res.json({
-        customer_count: counts.customer_count,
-        merchant_count: counts.merchant_count,
-        product_count: productSummary.product_count,
-        product_value: productSummary.product_value,
-      });
-    } catch (error) {
-      console.error(
-        'Marketplace profile count read failed:',
-        error.code ?? error.message,
-      );
-      return res.status(500).json({
-        error_code: 'marketplace_counts_unavailable',
-      });
-    }
-  });
-
-  router.get('/public-merchants', async (req, res) => {
-    const idsInput = req.query.ids;
-    const ids = typeof idsInput === 'string'
-      ? [...new Set(idsInput.split(',').map((id) => id.trim()))]
-      : [];
-    if (
-      ids.length === 0 ||
-      ids.length > 50 ||
-      ids.some((id) => !/^[A-Za-z0-9_-]{1,128}$/.test(id))
-    ) {
-      return res.status(400).json({ error_code: 'invalid_merchant_ids' });
-    }
-
-    try {
-      const profiles = await Promise.all(ids.map(async (id) => {
-        const snapshot = await database().ref(`profiles/${id}`).once('value');
-        return [id, publicMerchantSummary(snapshot.val(), id)];
-      }));
-      return res.json(Object.fromEntries(
-        profiles.filter(([, profile]) => profile != null),
-      ));
-    } catch (error) {
-      console.error(
-        'Public merchant summary read failed:',
-        error.code ?? error.message,
-      );
-      return res.status(500).json({
-        error_code: 'public_merchant_read_failed',
-      });
-    }
-  });
-
   router.get('/notifications', async (req, res) => {
     let caller;
     try {
@@ -3900,45 +3713,49 @@ function createDatabaseRouter({
       });
     }
 
-    const recipientFields = [
-      ['profile_id', caller.profileId],
-      ['profileId', caller.profileId],
-      ['user_id', caller.uid],
-      ['userId', caller.uid],
-      ['recipient_id', caller.profileId],
-      ['recipientId', caller.profileId],
-    ].filter(([, recipientId]) => recipientId);
-
     try {
+      const recipientIds = [...new Set([caller.profileId, caller.uid]
+        .map((id) => String(id ?? '').trim())
+        .filter(Boolean))];
+      const recipientFields = [
+        'profile_id',
+        'profileId',
+        'user_id',
+        'userId',
+        'recipient_id',
+        'recipientId',
+      ];
       const snapshots = await Promise.all(
-        recipientFields.map(([field, recipientId]) =>
+        recipientFields.flatMap((field) => recipientIds.map((id) =>
           database()
             .ref('notifications')
             .orderByChild(field)
-            .equalTo(recipientId)
-            .once('value'),
-        ),
+            .equalTo(id)
+            .once('value')
+        )),
       );
-      const notifications = new Map();
+      const notifications = {};
       for (const snapshot of snapshots) {
-        const values = snapshot.val();
-        if (!values || typeof values !== 'object' || Array.isArray(values)) {
+        const matches = snapshot.val();
+        if (!matches || typeof matches !== 'object' ||
+            Array.isArray(matches)) {
           continue;
         }
-        for (const [id, notification] of Object.entries(values)) {
+        for (const [notificationId, notification] of
+          Object.entries(matches)) {
           if (notificationBelongsToCaller(notification, caller)) {
-            notifications.set(id, notification);
+            notifications[notificationId] = notification;
           }
         }
       }
-      return res.json(Object.fromEntries(notifications));
+      return res.json(notifications);
     } catch (error) {
       console.error(
         'Notification list read failed:',
         error.code ?? error.message,
       );
       return res.status(500).json({
-        error_code: 'notification_list_failed',
+        error_code: 'notification_read_failed',
       });
     }
   });
@@ -3972,48 +3789,16 @@ function createDatabaseRouter({
     }
 
     try {
-      const notificationRef = database()
-        .ref(`notifications/${notificationId}`);
-      const markRead = (current) => {
-        if (!notificationBelongsToCaller(current, caller)) return;
-        return { ...current, is_read: true };
-      };
-      let result = await notificationRef.transaction(
-        markRead,
-        undefined,
-        false,
-      );
+      const result = await database()
+        .ref(`notifications/${notificationId}`)
+        .transaction((current) => {
+          if (!notificationBelongsToCaller(current, caller)) return;
+          return { ...current, is_read: true };
+        }, undefined, false);
       if (!result.committed) {
-        const latestSnapshot = await notificationRef.once('value');
-        const latest = latestSnapshot.val();
-        if (!notificationBelongsToCaller(latest, caller)) {
-          return res.status(404).json({
-            error_code: 'notification_not_found',
-          });
-        }
-        if (latest.is_read === true) {
-          return res.json({ success: true });
-        }
-
-        result = await notificationRef.transaction(
-          markRead,
-          undefined,
-          false,
-        );
-        if (!result.committed) {
-          const confirmedSnapshot = await notificationRef.once('value');
-          const confirmed = confirmedSnapshot.val();
-          if (!notificationBelongsToCaller(confirmed, caller)) {
-            return res.status(404).json({
-              error_code: 'notification_not_found',
-            });
-          }
-          if (confirmed.is_read !== true) {
-            return res.status(412).json({
-              error_code: 'precondition_failed',
-            });
-          }
-        }
+        return res.status(404).json({
+          error_code: 'notification_not_found',
+        });
       }
       return res.json({ success: true });
     } catch (error) {
@@ -4264,55 +4049,6 @@ function createDatabaseRouter({
         return res.status(403).json({ error_code: 'forbidden' });
       }
 
-      const pathParts = path.split('/');
-      const profileCountFields = new Set([
-        'role',
-        'shop_name',
-        'shopName',
-        'shop_category',
-        'shopCategory',
-        'is_archived',
-      ]);
-      const isProfileRootWrite =
-        pathParts[0] === 'profiles' && pathParts.length === 1;
-      const isProfileRecordWrite =
-        pathParts[0] === 'profiles' &&
-        (pathParts.length === 2 ||
-          (pathParts.length > 2 && profileCountFields.has(pathParts[2])));
-      const isProductRootWrite =
-        pathParts[0] === 'products' && pathParts.length === 1;
-      const isProductRecordWrite =
-        pathParts[0] === 'products' && pathParts.length >= 2;
-      const isProductSummaryWrite =
-        isProductRootWrite ||
-        (isProductRecordWrite &&
-          (pathParts.length === 2 ||
-            affectsMarketplaceProductSummaryField(pathParts[2])));
-      const isPricingSummaryWrite =
-        pathParts[0] === 'settings' && pathParts[1] === 'pricing';
-      if (isProfileRootWrite || isProfileRecordWrite) {
-        await getMarketplaceProfileCounts(database());
-      }
-      if (isProductSummaryWrite) {
-        await getMarketplaceProductSummary(database());
-      }
-      let profileCountBefore = pathParts.length === 2
-        ? current
-        : isProfileRecordWrite
-          ? (await database().ref(`profiles/${pathParts[1]}`)
-            .once('value')).val()
-          : null;
-      let profileCountAfter;
-      let merchantArchiveChanged = false;
-      let productSummaryBefore = isProductRecordWrite
-        ? pathParts.length === 2
-          ? current
-          : isProductSummaryWrite
-            ? (await database().ref(`products/${pathParts[1]}`)
-              .once('value')).val()
-            : null
-        : null;
-      let productSummaryAfter;
       const result = await ref.transaction((latest) => {
         const latestValue = latest ?? null;
         if (ifMatch === 'null_etag' && latestValue != null) return;
@@ -4334,24 +4070,6 @@ function createDatabaseRouter({
           dispatcherDriver,
           dispatcherAssignedAt,
         );
-        if (isProfileRecordWrite && pathParts.length === 2) {
-          profileCountBefore = latestValue;
-          profileCountAfter = transactionNext;
-          merchantArchiveChanged =
-            (latestValue?.is_archived === true) !==
-            (transactionNext?.is_archived === true);
-        } else if (
-          isProfileRecordWrite &&
-          pathParts.length > 2 &&
-          pathParts[2] === 'is_archived'
-        ) {
-          merchantArchiveChanged =
-            (latestValue === true) !== (transactionNext === true);
-        }
-        if (isProductRecordWrite && pathParts.length === 2) {
-          productSummaryBefore = latestValue;
-          productSummaryAfter = transactionNext;
-        }
         if (
           path.split('/')[0] === 'products' &&
           caller.role === 'merchant' &&
@@ -4368,61 +4086,7 @@ function createDatabaseRouter({
       }, undefined, false);
 
       if (!result.committed) {
-        const parts = path.split('/');
-        if (req.method === 'PATCH' && parts[0] === 'profiles' &&
-            parts.length === 2) {
-          const latestSnapshot = await ref.once('value');
-          const latest = latestSnapshot.val();
-          const latestNext = applyPatch(latest, req.body);
-          const latestAuthUid = String(
-            latest?.auth_uid ?? latest?.authUid ?? '',
-          ).trim();
-          if (!latest ||
-              (!isAdmin(caller) &&
-               latestAuthUid &&
-               latestAuthUid !== caller.uid) ||
-              !canWrite(path, caller, latest, latestNext)) {
-            return res.status(403).json({ error_code: 'forbidden' });
-          }
-          await ref.update(req.body);
-          const savedSnapshot = await ref.once('value');
-          await updateMarketplaceProfileCounts(
-            database(),
-            latest,
-            savedSnapshot.val(),
-          );
-          return res.json(savedSnapshot.val());
-        }
         return res.status(412).json({ error_code: 'precondition_failed' });
-      }
-      if (isProfileRecordWrite) {
-        if (pathParts.length > 2) {
-          profileCountAfter = (await database()
-            .ref(`profiles/${pathParts[1]}`).once('value')).val();
-        }
-        await updateMarketplaceProfileCounts(
-          database(),
-          profileCountBefore,
-          profileCountAfter,
-        );
-      } else if (isProfileRootWrite) {
-        await rebuildMarketplaceProfileCounts(database());
-      }
-      if (isProductRecordWrite && isProductSummaryWrite) {
-        if (pathParts.length > 2) {
-          productSummaryAfter = (await database()
-            .ref(`products/${pathParts[1]}`).once('value')).val();
-        }
-        await updateMarketplaceProductSummary(
-          database(),
-          productSummaryBefore,
-          productSummaryAfter,
-        );
-      } else if (isProductRootWrite || isPricingSummaryWrite) {
-        await rebuildMarketplaceProductSummary(database());
-      }
-      if (isProfileRootWrite || merchantArchiveChanged) {
-        await rebuildMarketplaceProductSummary(database());
       }
       if (req.method === 'DELETE' &&
           isAdmin(caller) &&

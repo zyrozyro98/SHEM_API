@@ -15,7 +15,6 @@ const {
 
 const maxImageBytes = 2 * 1024 * 1024;
 const maxVideoBytes = 12 * 1024 * 1024;
-const maxLegacyProfileImageLength = 4 * 1024 * 1024;
 const mediaDirectories = {
   products: process.env.GITHUB_PRODUCTS_DIRECTORY?.trim() || 'assets/products',
   promotions:
@@ -63,106 +62,6 @@ function getStorageBucketName(storage) {
   throw new Error('Firebase Storage bucket is not configured');
 }
 
-function profileImageAsset(imageUrl, uid) {
-  if (typeof imageUrl !== 'string' || !imageUrl.trim()) return null;
-  const value = imageUrl.trim();
-  const storageMatch = /^gs:\/\/([^/]+)\/(.+)$/.exec(value);
-  if (storageMatch) {
-    const ownerPrefix = `private/profiles/${uid}/`;
-    const objectPath = storageMatch[2];
-    if (
-      objectPath.startsWith(ownerPrefix) &&
-      /^[A-Za-z0-9_.-]+$/.test(objectPath.slice(ownerPrefix.length))
-    ) {
-      return {
-        type: 'firebase',
-        bucketName: storageMatch[1],
-        objectPath,
-      };
-    }
-    return null;
-  }
-
-  const repository = process.env.GITHUB_REPOSITORY?.trim() || '';
-  const [owner, repositoryName] = repository.split('/');
-  if (!owner || !repositoryName || repository.split('/').length !== 2) {
-    return null;
-  }
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' ||
-        url.hostname !== 'raw.githubusercontent.com') {
-      return null;
-    }
-    const segments = url.pathname.split('/').filter(Boolean);
-    if (segments.length < 4) return null;
-    const urlOwner = decodeURIComponent(segments.shift());
-    const urlRepository = decodeURIComponent(segments.shift());
-    const branch = decodeURIComponent(segments.shift());
-    const pathSegments = segments.map((segment) => decodeURIComponent(segment));
-    const directory = mediaDirectories.storefronts
-      .replace(/^\/+|\/+$/g, '')
-      .split('/');
-    if (
-      urlOwner !== owner ||
-      urlRepository !== repositoryName ||
-      !branch ||
-      pathSegments.length !== directory.length + 1 ||
-      !directory.every((segment, index) =>
-        pathSegments[index] === segment) ||
-      !/^[A-Za-z0-9_.-]+$/.test(pathSegments[pathSegments.length - 1])
-    ) {
-      return null;
-    }
-    return {
-      type: 'github',
-      owner,
-      repository: repositoryName,
-      branch,
-      path: pathSegments.join('/'),
-    };
-  } catch (_) {
-    return null;
-  }
-}
-
-async function deleteGitHubProfileImage(asset) {
-  const token = process.env.GITHUB_TOKEN?.trim();
-  if (!token) throw new Error('GitHub media deletion is not configured');
-  const encodedPath = asset.path.split('/').map(encodeURIComponent).join('/');
-  const apiUrl =
-    `https://api.github.com/repos/${asset.owner}/${asset.repository}` +
-    `/contents/${encodedPath}`;
-  const headers = {
-    Accept: 'application/vnd.github+json',
-    Authorization: `Bearer ${token}`,
-    'X-GitHub-Api-Version': '2022-11-28',
-  };
-  const lookup = await fetch(
-    `${apiUrl}?ref=${encodeURIComponent(asset.branch)}`,
-    { headers },
-  );
-  if (lookup.status === 404) return;
-  if (!lookup.ok) {
-    throw new Error(`GitHub media lookup failed with HTTP ${lookup.status}`);
-  }
-  const file = await lookup.json();
-  if (!file?.sha) throw new Error('GitHub media SHA is missing');
-
-  const response = await fetch(apiUrl, {
-    method: 'DELETE',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      message: `Delete replaced profile image ${asset.path}`,
-      sha: file.sha,
-      branch: asset.branch,
-    }),
-  });
-  if (!response.ok) {
-    throw new Error(`GitHub media deletion failed with HTTP ${response.status}`);
-  }
-}
-
 function hashSwitchSecret(secret) {
   return crypto.createHash('sha256').update(secret).digest('hex');
 }
@@ -200,49 +99,14 @@ function createFirebaseDependencies({
       return snapshot.val();
     },
     resolveProfileByUid: async (uid) => {
-      const normalizedUid = String(uid ?? '').trim();
-      if (!normalizedUid) return null;
-      const db = database();
-      const authIndex = (await db.ref(`auth_index/${normalizedUid}`)
-        .once('value')).val() ?? {};
-      const indexedProfileId = String(
-        authIndex.profile_id ??
-          normalizeYemenPhoneKey(authIndex.phone) ??
-          normalizedUid,
-      ).trim();
-      const indexedProfile = (await db.ref(`profiles/${indexedProfileId}`)
-        .once('value')).val();
-      const indexedUid = String(
-        indexedProfile?.auth_uid ?? indexedProfile?.authUid ?? '',
-      ).trim();
-      if (
-        indexedProfile &&
-        (!indexedUid || indexedUid === normalizedUid)
-      ) {
-        return { profileId: indexedProfileId, profile: indexedProfile };
-      }
-
-      for (const field of ['auth_uid', 'authUid']) {
-        const snapshot = await db.ref('profiles').orderByChild(field)
-          .equalTo(normalizedUid).once('value');
-        const profiles = snapshot.val();
-        if (!profiles || typeof profiles !== 'object') continue;
-        for (const [profileId, profile] of Object.entries(profiles)) {
-          const linkedUid = String(
-            profile?.auth_uid ?? profile?.authUid ?? '',
-          ).trim();
-          if (linkedUid !== normalizedUid) continue;
-          try {
-            await db.ref(`auth_index/${normalizedUid}`)
-              .update({ profile_id: profileId });
-          } catch (error) {
-            console.error(
-              'Auth profile index repair failed:',
-              error.code ?? error.message,
-            );
-          }
-          return { profileId, profile };
-        }
+      const snapshot = await database().ref('profiles').once('value');
+      const profiles = snapshot.val();
+      if (!profiles || typeof profiles !== 'object') return null;
+      for (const [profileId, profile] of Object.entries(profiles)) {
+        const linkedUid = String(
+          profile?.auth_uid ?? profile?.authUid ?? '',
+        ).trim();
+        if (linkedUid === uid) return { profileId, profile };
       }
       return null;
     },
@@ -738,144 +602,166 @@ function createMediaRouter(dependencies = createFirebaseDependencies()) {
     }
   });
 
-  router.post(
-    '/profile-image/replace',
-    requireFirebaseUser,
-    async (req, res) => {
-      const uid = String(req.firebaseUser?.uid ?? '').trim();
-      const oldImageInput = req.body?.old_image_url;
-      const oldImageHashInput = req.body?.old_image_sha256;
-      const newImageInput = req.body?.new_image_url;
-      if (
-        oldImageInput != null && typeof oldImageInput !== 'string' ||
-        oldImageHashInput != null && typeof oldImageHashInput !== 'string' ||
-        newImageInput != null && typeof newImageInput !== 'string'
-      ) {
-        return res.status(400).json({ error_code: 'invalid_profile_image' });
+  router.post('/profile-image/replace', requireFirebaseUser, async (req, res) => {
+    const uid = String(req.firebaseUser?.uid ?? '').trim();
+    const newImageUrl = req.body?.new_image_url == null
+      ? null
+      : String(req.body.new_image_url).trim();
+    const oldImageUrl = req.body?.old_image_url == null
+      ? null
+      : String(req.body.old_image_url);
+    const oldImageDigest = String(req.body?.old_image_sha256 ?? '')
+      .trim()
+      .toLowerCase();
+    if (
+      !uid ||
+      (newImageUrl != null && newImageUrl.length > 4096) ||
+      (oldImageUrl != null && oldImageUrl.length > 4096) ||
+      (oldImageDigest && !/^[a-f0-9]{64}$/.test(oldImageDigest))
+    ) {
+      return res.status(400).json({ error_code: 'invalid_profile_image' });
+    }
+
+    try {
+      const db = databaseProvider();
+      const authIndex = (await db.ref(`auth_index/${uid}`)
+        .once('value')).val() ?? {};
+      const profileId = String(
+        authIndex.profile_id || req.firebaseUser.profile_id || uid,
+      ).trim();
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(profileId)) {
+        return res.status(403).json({ error_code: 'forbidden' });
       }
-      const oldImage = oldImageInput?.trim() || null;
-      const oldImageSha256 = oldImageHashInput?.trim().toLowerCase() || null;
-      const newImage = newImageInput?.trim() || null;
-      const oldImageTooLong = oldImage?.length > 4096 &&
-        (!oldImage.toLowerCase().startsWith('data:image/') ||
-          oldImage.length > maxLegacyProfileImageLength);
-      if (
-        !uid ||
-        oldImageSha256 && !/^[a-f0-9]{64}$/.test(oldImageSha256) ||
-        oldImageSha256 && oldImageInput != null ||
-        oldImageTooLong ||
-        newImage?.length > 4096
-      ) {
-        return res.status(400).json({ error_code: 'invalid_profile_image' });
+
+      const profileRef = db.ref(`profiles/${profileId}`);
+      const profile = (await profileRef.once('value')).val();
+      if (!profile) {
+        return res.status(404).json({ error_code: 'profile_not_found' });
       }
-      const matchesOldImage = (value) => oldImageSha256
-        ? crypto.createHash('sha256')
-          .update(String(value ?? ''))
-          .digest('hex') === oldImageSha256
-        : String(value ?? '') === (oldImage ?? '');
+      const linkedUid = String(profile.auth_uid ?? profile.authUid ?? '').trim();
+      if (linkedUid && linkedUid !== uid) {
+        return res.status(403).json({ error_code: 'forbidden' });
+      }
 
-      try {
-        const db = databaseProvider();
-        const authIndexSnapshot = await db.ref(`auth_index/${uid}`)
-          .once('value');
-        const profileId = String(
-          authIndexSnapshot.val()?.profile_id ||
-          req.firebaseUser.profile_id ||
-          '',
-        ).trim();
-        if (!/^[A-Za-z0-9_-]{1,128}$/.test(profileId)) {
-          return res.status(404).json({ error_code: 'profile_not_found' });
+      const storage = storageProvider();
+      const bucketName = getStorageBucketName(storage);
+      let newObjectPath = null;
+      if (newImageUrl != null) {
+        const newObject = /^gs:\/\/([^/]+)\/(.+)$/.exec(newImageUrl);
+        const newObjectSegments = newObject?.[2].split('/') ?? [];
+        const newPrivateObject = newObject &&
+          newObject[1] === bucketName &&
+          newObjectSegments.length === 4 &&
+          newObjectSegments[0] === 'private' &&
+          newObjectSegments[1] === 'profiles' &&
+          newObjectSegments[2] === uid &&
+          /^[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp|avif)$/i
+            .test(newObjectSegments[3]);
+        const repoParts = String(process.env.GITHUB_REPOSITORY ?? '')
+          .split('/');
+        const storefrontDirectory = mediaDirectories.storefronts
+          .replace(/^\/+|\/+$/g, '')
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/');
+        const branch = encodeURIComponent(
+          process.env.GITHUB_BRANCH || 'main',
+        );
+        let isOwnedStorefrontImage = false;
+        try {
+          const publicImage = new URL(newImageUrl);
+          const prefix = repoParts.length === 2
+            ? `/${repoParts[0]}/${repoParts[1]}/${branch}/${storefrontDirectory}/`
+            : '';
+          isOwnedStorefrontImage =
+            String(profile.role ?? '').toLowerCase() === 'merchant' &&
+            publicImage.protocol === 'https:' &&
+            publicImage.hostname === 'raw.githubusercontent.com' &&
+            !publicImage.search &&
+            !publicImage.hash &&
+            prefix.length > 0 &&
+            publicImage.pathname.startsWith(prefix) &&
+            /\.(?:jpg|jpeg|png|webp|avif)$/i.test(publicImage.pathname);
+        } catch (_) {
+          isOwnedStorefrontImage = false;
         }
-
-        const profileRef = db.ref(`profiles/${profileId}`);
-        const profileSnapshot = await profileRef.once('value');
-        const profile = profileSnapshot.val();
-        const linkedUid = String(
-          profile?.auth_uid ?? profile?.authUid ?? '',
-        ).trim();
-        if (!profile || linkedUid !== uid) {
-          return res.status(403).json({ error_code: 'forbidden' });
-        }
-        if (!matchesOldImage(profile.profile_image)) {
-          return res.status(409).json({
-            error_code: 'profile_image_changed',
-          });
-        }
-
-        if (newImage && !profileImageAsset(newImage, uid)) {
+        if (!newPrivateObject && !isOwnedStorefrontImage) {
           return res.status(400).json({
             error_code: 'invalid_profile_image',
           });
         }
-        if (!oldImageSha256 && oldImage === newImage) {
-          return res.json({
-            success: true,
-            profile_image_updated: true,
-            old_image_deleted: true,
-          });
-        }
-
-        const updateResult = await profileRef.transaction((current) => {
-          const currentUid = String(
-            current?.auth_uid ?? current?.authUid ?? '',
-          ).trim();
-          if (!current || currentUid !== uid ||
-              !matchesOldImage(current.profile_image)) {
-            return;
-          }
-          return { ...current, profile_image: newImage };
-        }, undefined, false);
-        if (!updateResult.committed) {
-          return res.status(409).json({
-            error_code: 'profile_image_changed',
-          });
-        }
-
-        let oldImageDeleted = Boolean(oldImageSha256) || !oldImage ||
-          oldImage.startsWith('data:image/');
-        const oldAsset = profileImageAsset(oldImage, uid);
-        if (oldAsset) {
-          try {
-            if (oldAsset.type === 'firebase') {
-              const storage = storageProvider();
-              if (oldAsset.bucketName !== getStorageBucketName(storage)) {
-                return res.json({
-                  success: true,
-                  profile_image_updated: true,
-                  old_image_deleted: false,
-                });
-              }
-              await storage.bucket(oldAsset.bucketName)
-                .file(oldAsset.objectPath)
-                .delete({ ignoreNotFound: true });
-            } else {
-              await deleteGitHubProfileImage(oldAsset);
-            }
-            oldImageDeleted = true;
-          } catch (error) {
-            console.error(
-              'Old profile image deletion failed:',
-              error.code ?? error.message,
-            );
+        if (newPrivateObject) {
+          newObjectPath = newObject[2];
+          const [exists] = await storage.bucket(bucketName)
+            .file(newObjectPath).exists();
+          if (!exists) {
+            return res.status(400).json({
+              error_code: 'invalid_profile_image',
+            });
           }
         }
+      }
 
-        return res.json({
-          success: true,
-          profile_image_updated: true,
-          old_image_deleted: oldImageDeleted,
-        });
-      } catch (error) {
-        console.error(
-          'Profile image replacement failed:',
-          error.code ?? error.message,
-        );
-        return res.status(500).json({
-          error_code: 'profile_image_replace_failed',
+      const result = await profileRef.transaction((current) => {
+        if (!current) return;
+        const currentImage = current.profile_image == null
+          ? null
+          : String(current.profile_image);
+        const oldImageMatches = oldImageDigest
+          ? currentImage != null &&
+            currentImage.toLowerCase().startsWith('data:image/') &&
+            crypto.createHash('sha256')
+              .update(currentImage)
+              .digest('hex') === oldImageDigest
+          : currentImage === oldImageUrl;
+        if (!oldImageMatches) return;
+        return { ...current, profile_image: newImageUrl };
+      }, undefined, false);
+      if (!result.committed) {
+        return res.status(409).json({
+          error_code: 'profile_image_changed',
         });
       }
-    },
-  );
+
+      let oldImageDeleted = false;
+      const oldObject = oldImageUrl == null
+        ? null
+        : /^gs:\/\/([^/]+)\/private\/profiles\/([^/]+)\/([A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp|avif))$/i
+            .exec(oldImageUrl);
+      if (
+        oldObject &&
+        oldObject[1] === bucketName &&
+        oldObject[2] === uid &&
+        oldImageUrl !== newImageUrl
+      ) {
+        try {
+          await storage.bucket(bucketName)
+            .file(`private/profiles/${uid}/${oldObject[3]}`)
+            .delete({ ignoreNotFound: true });
+          oldImageDeleted = true;
+        } catch (error) {
+          console.error(
+            'Old profile image deletion failed:',
+            error.code ?? error.message,
+          );
+        }
+      }
+
+      return res.json({
+        success: true,
+        profile_image_updated: true,
+        old_image_deleted: oldImageDeleted,
+      });
+    } catch (error) {
+      console.error(
+        'Profile image replacement failed:',
+        error.code ?? error.message,
+      );
+      return res.status(500).json({
+        error_code: 'profile_image_update_failed',
+      });
+    }
+  });
 
   router.post('/upload', requireFirebaseUser, parseUpload, async (req, res) => {
     if (!req.file) {
