@@ -2146,6 +2146,11 @@ function createDatabaseRouter({
     const authIndex = authIndexSnapshot.val() ?? {};
     const claimedProfileId = String(token.profile_id ?? '').trim();
     const indexedProfileId = String(authIndex.profile_id ?? '').trim();
+    const otpSignupExpiresAtMs = Number(token.otp_signup_expires_at_ms);
+    const otpSignup = token.otp_signup === true &&
+      token.otp_verified === true &&
+      Number.isFinite(otpSignupExpiresAtMs) &&
+      otpSignupExpiresAtMs > Date.now();
     let profileId = '';
     let profile = null;
     const preferredProfileIds = [
@@ -2226,7 +2231,7 @@ function createDatabaseRouter({
       (
         token.uid !== profileId &&
         !(
-          token.otp_signup === true &&
+          otpSignup &&
           role === 'customer' &&
           /^\d{12}$/.test(claimedProfileId)
         )
@@ -2243,7 +2248,7 @@ function createDatabaseRouter({
       profileName: String(profile?.full_name ?? profile?.name ?? '').trim(),
       emailVerified: token.email_verified === true,
       email: token.email,
-      otpSignup: token.otp_signup === true,
+      otpSignup,
       googleProvider: token.firebase?.sign_in_provider === 'google.com' ||
         (Array.isArray(token.firebase?.identities?.['google.com']) &&
           token.firebase.identities['google.com'].length > 0),

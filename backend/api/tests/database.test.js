@@ -277,7 +277,9 @@ test('phone migration preserves UID and moves customer data and references', asy
         uid: 'new-customer-auth-uid',
         profile_id: oldProfileId,
         role: 'customer',
+        otp_verified: true,
         otp_signup: true,
+        otp_signup_expires_at_ms: Date.now() + 60_000,
       },
     },
   });
@@ -587,6 +589,7 @@ for (const role of ['merchant', 'driver']) {
           role: 'customer',
           otp_verified: true,
           otp_signup: true,
+          otp_signup_expires_at_ms: Date.now() + 60_000,
         },
       },
     });
@@ -642,6 +645,7 @@ test('verified signup with a released phone may create a profile using a fresh U
         role: 'customer',
         otp_verified: true,
         otp_signup: true,
+        otp_signup_expires_at_ms: Date.now() + 60_000,
       },
     },
   });
@@ -675,6 +679,40 @@ test('verified signup with a released phone may create a profile using a fresh U
   }
 });
 
+test('expired signup authorization cannot create a profile', async () => {
+  const phoneKey = '967771111111';
+  const { server, store } = await startDatabaseApp({
+    users: {
+      'expired-signup-token': {
+        uid: 'expired-signup-uid',
+        profile_id: phoneKey,
+        role: 'customer',
+        otp_verified: true,
+        otp_signup: true,
+        otp_signup_expires_at_ms: Date.now() - 1,
+      },
+    },
+  });
+
+  try {
+    const result = await request(server, `profiles/${phoneKey}`, {
+      method: 'PUT',
+      token: 'expired-signup-token',
+      body: {
+        id: phoneKey,
+        phone: '+967771111111',
+        role: 'customer',
+        auth_uid: 'expired-signup-uid',
+      },
+    });
+
+    assert.equal(result.status, 401);
+    assert.equal(store.values.profiles?.[phoneKey], undefined);
+  } finally {
+    await closeServer(server);
+  }
+});
+
 test('Google profile creation requires the verified Google identity in the token', async () => {
   const phoneKey = '967771111111';
   const uid = 'google-auth-uid';
@@ -685,6 +723,8 @@ test('Google profile creation requires the verified Google identity in the token
         profile_id: phoneKey,
         role: 'customer',
         otp_signup: true,
+        otp_verified: true,
+        otp_signup_expires_at_ms: Date.now() + 60_000,
         email: 'google@example.com',
         email_verified: true,
         firebase: {
@@ -741,7 +781,9 @@ test('a verified signup UID cannot create another phone profile', async () => {
         uid,
         profile_id: firstPhoneKey,
         role: 'customer',
+        otp_verified: true,
         otp_signup: true,
+        otp_signup_expires_at_ms: Date.now() + 60_000,
       },
     },
   });

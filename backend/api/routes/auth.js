@@ -11,6 +11,7 @@ const {
 
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const OTP_SIGNUP_SESSION_TTL_MS = 15 * 60 * 1000;
 
 class WhatsAppOtpError extends Error {
   constructor(message, code, statusCode, details = {}) {
@@ -842,7 +843,13 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
         profile_id: phoneKey,
         role: String(profile?.role ?? 'customer').trim().toLowerCase(),
         otp_verified: true,
-        ...(isNewSignup ? { otp_signup: true } : {}),
+        ...(isNewSignup
+          ? {
+              otp_signup: true,
+              otp_signup_expires_at_ms:
+                Date.now() + OTP_SIGNUP_SESSION_TTL_MS,
+            }
+          : {}),
       });
       return res.json({
         success: true,
@@ -876,6 +883,57 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
                   ? 'تجاوزت عدد محاولات التحقق. اطلب رمزًا جديدًا.'
                   : 'رمز التحقق غير صحيح أو انتهت صلاحيته.',
         });
+    }
+  });
+
+  router.post('/prepare-signup', async (req, res) => {
+    const authorization = req.headers.authorization ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(authorization);
+    if (!match) {
+      return res.status(401).json({ error_code: 'authentication_required' });
+    }
+
+    try {
+      const user = await verifyIdToken(match[1]);
+      const profileId = String(user.profile_id ?? '').trim();
+      const expiresAt = Number(user.otp_signup_expires_at_ms);
+      if (
+        !user.uid ||
+        user.otp_signup !== true ||
+        user.otp_verified !== true ||
+        !profileId ||
+        normalizeYemenPhoneKey(profileId) !== profileId ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= Date.now()
+      ) {
+        return res.status(403).json({
+          error_code: 'signup_session_invalid',
+        });
+      }
+
+      if (await readProfile(profileId)) {
+        return res.status(409).json({ error_code: 'account_exists' });
+      }
+
+      await updateCustomClaims(user.uid, {
+        profile_id: profileId,
+        role: 'customer',
+        otp_signup: true,
+        otp_verified: true,
+        otp_signup_expires_at_ms: expiresAt,
+      });
+      return res.json({ success: true });
+    } catch (error) {
+      console.error(
+        'Signup session preparation failed:',
+        error.code ?? 'unknown',
+      );
+      const status = error.code === 'FIREBASE_ADMIN_NOT_CONFIGURED' ? 503 : 500;
+      return res.status(status).json({
+        error_code: status === 503
+          ? 'auth_not_configured'
+          : 'signup_session_prepare_failed',
+      });
     }
   });
 
@@ -937,6 +995,9 @@ function createAuthRouter(dependencies = createFirebaseDependencies()) {
       await updateCustomClaims(user.uid, {
         profile_id: profileId,
         role,
+        otp_signup: false,
+        otp_verified: false,
+        otp_signup_expires_at_ms: 0,
       });
       return res.json({ success: true, profile_id: profileId, role });
     } catch (error) {

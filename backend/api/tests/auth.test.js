@@ -337,6 +337,88 @@ test('signup OTP creates a new Firebase UID independent of the phone number', as
     assert.notEqual(tokenRequest.uid, '967771234567');
     assert.equal(tokenRequest.claims.profile_id, '967771234567');
     assert.equal(tokenRequest.claims.otp_signup, true);
+    assert.equal(tokenRequest.claims.otp_verified, true);
+    assert.ok(tokenRequest.claims.otp_signup_expires_at_ms > Date.now());
+    assert.ok(
+      tokenRequest.claims.otp_signup_expires_at_ms <=
+        Date.now() + 15 * 60 * 1000,
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('prepare-signup validates and renews the temporary signup claims', async () => {
+  const expiresAt = Date.now() + 60_000;
+  let updatedClaims;
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'new-signup-uid',
+      profile_id: '967771234567',
+      otp_signup: true,
+      otp_verified: true,
+      otp_signup_expires_at_ms: expiresAt,
+    }),
+    updateCustomClaims: async (...args) => {
+      updatedClaims = args;
+    },
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/prepare-signup`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer signup-id-token' },
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(result, { success: true });
+    assert.deepEqual(updatedClaims, [
+      'new-signup-uid',
+      {
+        profile_id: '967771234567',
+        role: 'customer',
+        otp_signup: true,
+        otp_verified: true,
+        otp_signup_expires_at_ms: expiresAt,
+      },
+    ]);
+  } finally {
+    server.close();
+  }
+});
+
+test('prepare-signup rejects an expired OTP signup grant', async () => {
+  let updated = false;
+  const server = await startAuthApp({
+    verifyIdToken: async () => ({
+      uid: 'expired-signup-uid',
+      profile_id: '967771234567',
+      otp_signup: true,
+      otp_verified: true,
+      otp_signup_expires_at_ms: Date.now() - 1,
+    }),
+    updateCustomClaims: async () => {
+      updated = true;
+    },
+  });
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/auth/prepare-signup`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer signup-id-token' },
+      },
+    );
+    const result = await response.json();
+
+    assert.equal(response.status, 403);
+    assert.equal(result.error_code, 'signup_session_invalid');
+    assert.equal(updated, false);
   } finally {
     server.close();
   }
@@ -663,7 +745,13 @@ test('session sync grants claims only for a profile linked to the Firebase UID',
     ]);
     assert.deepEqual(syncedClaims, [
       'linked-user',
-      { profile_id: 'merchant-profile', role: 'merchant' },
+      {
+        profile_id: 'merchant-profile',
+        role: 'merchant',
+        otp_signup: false,
+        otp_verified: false,
+        otp_signup_expires_at_ms: 0,
+      },
     ]);
   } finally {
     server.close();
