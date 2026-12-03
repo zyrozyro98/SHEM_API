@@ -20,8 +20,12 @@ async function startAuthApp(dependencies = {}) {
       verified: otp === '123456',
       code: 'OTP_INVALID',
     }),
-    sendOtpMessage: async () => {},
-    buildOtpChallenge: (phoneKey) => ({ id: `${phoneKey}-test-challenge` }),
+    sendOtpMessage: async () => ({
+      messageId: 'test-wevlix-message',
+      status: 'queued',
+    }),
+    storeOtpMessageId: async () => {},
+    buildOtpChallenge: () => ({ id: 'test-challenge' }),
     syncVerifiedEmail: async () => {},
     updateGoogleLink: async () => {},
     findProfileByGoogleIdentity: async () => null,
@@ -40,62 +44,47 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
 }
 
-test('request-otp sends an OTP through the Smart iMessage text API', async () => {
+test('request-otp sends a Wevlix OTP and stores its message ID', async () => {
   const originalFetch = global.fetch;
   const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
-    'OTP_HMAC_SECRET',
+    'WEVLIX_API_KEY',
+    'WEVLIX_BASE_URL',
   ].map((key) => [key, process.env[key]]));
 
-  let sentUrl;
-  let sentPayload = null;
-  let sentAuthorization;
-  let statusUrl;
-  let statusAuthorization;
+  let requestUrl;
+  let requestPayload;
+  let requestApiKey;
   let savedChallenge;
+  let storedMessageId;
 
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
-    if (options.method === 'POST') {
-      sentUrl = String(url);
-      sentPayload = JSON.parse(options.body);
-      sentAuthorization = options.headers.Authorization;
-      return new Response(JSON.stringify({
-        sent: true,
-        message: 'ok',
-        id: 42,
-      }), {
-        status: 202,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    statusUrl = String(url);
-    statusAuthorization = options.headers.Authorization;
+    requestUrl = String(url);
+    requestPayload = JSON.parse(options.body);
+    requestApiKey = options.headers['X-API-Key'];
     return new Response(JSON.stringify({
-      id: 42,
-      status: 'delivered',
-      ack: 'device',
+      success: true,
+      data: { messageId: 'wevlix-message-42', status: 'queued' },
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   };
 
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
-  process.env.OTP_HMAC_SECRET = 'test-secret-with-more-than-thirty-two-characters';
+  process.env.WEVLIX_API_KEY = 'test-wevlix-api-key';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
-    buildOtpChallenge: authRouter.createOtpChallenge,
+    sendOtpMessage: authRouter.sendWevlixOtp,
+    buildOtpChallenge: () => authRouter.createOtpChallenge(),
     storeOtpChallenge: async (_phoneKey, challenge) => {
       savedChallenge = challenge;
+    },
+    storeOtpMessageId: async (_phoneKey, challenge, messageId) => {
+      challenge.provider_message_id = messageId;
+      storedMessageId = messageId;
     },
   });
   const { port } = server.address();
@@ -110,26 +99,16 @@ test('request-otp sends an OTP through the Smart iMessage text API', async () =>
     const json = await response.json();
     assert.equal(response.status, 200);
     assert.equal(json.success, true);
-    assert.match(json.message, /تم إرسال/i);
-    const url = new URL(sentUrl);
-    assert.equal(url.pathname, '/api/v1/messages/text');
-    assert.equal(url.searchParams.get('instance_name'), 'demo-instance');
-    assert.equal(new URL(statusUrl).pathname, '/api/v1/messages/42');
-    const sentOtp = sentPayload.body.match(/هو (\d{6})\./)?.[1];
-    assert.ok(sentOtp);
-    assert.equal(sentPayload.to, '967771234567');
-    assert.equal(
-      sentPayload.body,
-      `رمز التحقق الخاص بك من SHEM هو ${sentOtp}. صالح لمدة 5 دقائق.`,
-    );
-    assert.equal(sentAuthorization, 'Bearer demo-token');
-    assert.equal(statusAuthorization, 'Bearer demo-token');
+    assert.match(json.message, /تم قبول/i);
+    assert.equal(new URL(requestUrl).pathname, '/v1/otp/send');
+    assert.equal(requestPayload.to, '+967771234567');
+    assert.equal(requestPayload.clientMessageId, savedChallenge.id);
+    assert.equal(requestPayload.locale, 'ar');
+    assert.equal(requestApiKey, 'test-wevlix-api-key');
     assert.equal(json.otp, undefined);
     assert.equal(savedChallenge.status, 'pending');
-    assert.equal(savedChallenge.otp_hash, crypto
-      .createHmac('sha256', process.env.OTP_HMAC_SECRET)
-      .update(`967771234567:${savedChallenge.salt}:${sentOtp}`)
-      .digest('hex'));
+    assert.equal(savedChallenge.otp_hash, undefined);
+    assert.equal(storedMessageId, 'wevlix-message-42');
   } finally {
     server.close();
     global.fetch = originalFetch;
@@ -140,11 +119,95 @@ test('request-otp sends an OTP through the Smart iMessage text API', async () =>
   }
 });
 
+test('verifyOtpWithWevlix posts the message ID and code to the verify endpoint',
+  async () => {
+    const originalFetch = global.fetch;
+    const originalApiKey = process.env.WEVLIX_API_KEY;
+    const originalBaseUrl = process.env.WEVLIX_BASE_URL;
+    let requestUrl;
+    let requestPayload;
+    let requestApiKey;
+    global.fetch = async (url, options) => {
+      requestUrl = String(url);
+      requestPayload = JSON.parse(options.body);
+      requestApiKey = options.headers['X-API-Key'];
+      return new Response(JSON.stringify({
+        success: true,
+        data: { verified: true },
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    process.env.WEVLIX_API_KEY = 'test-wevlix-api-key';
+    process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
+
+    try {
+      assert.equal(
+        await authRouter.verifyOtpWithWevlix('wevlix-message-42', '123456'),
+        true,
+      );
+      assert.equal(new URL(requestUrl).pathname, '/v1/otp/verify');
+      assert.deepEqual(requestPayload, {
+        messageId: 'wevlix-message-42',
+        code: '123456',
+      });
+      assert.equal(requestApiKey, 'test-wevlix-api-key');
+    } finally {
+      global.fetch = originalFetch;
+      if (originalApiKey === undefined) delete process.env.WEVLIX_API_KEY;
+      else process.env.WEVLIX_API_KEY = originalApiKey;
+      if (originalBaseUrl === undefined) delete process.env.WEVLIX_BASE_URL;
+      else process.env.WEVLIX_BASE_URL = originalBaseUrl;
+    }
+  });
+
+test('the OTP challenge verifier uses its stored Wevlix message ID', async () => {
+  let challenge = {
+    id: 'test-challenge',
+    status: 'pending',
+    attempts: 0,
+    provider_message_id: 'wevlix-message-42',
+  };
+  let verifiedMessageId;
+  let verifiedCode;
+  const database = {
+    ref: () => ({
+      once: async () => ({ val: () => challenge }),
+      transaction: async (update) => {
+        const next = update(challenge);
+        if (next === undefined) return { committed: false };
+        challenge = next;
+        return { committed: true };
+      },
+    }),
+  };
+  const dependencies = authRouter.createFirebaseDependencies({
+    getOtpDatabase: () => database,
+    verifyOtp: async (messageId, code) => {
+      verifiedMessageId = messageId;
+      verifiedCode = code;
+      return true;
+    },
+  });
+
+  const result = await dependencies.verifyOtpChallenge(
+    '967771234567',
+    '123456',
+  );
+
+  assert.deepEqual(result, { verified: true });
+  assert.equal(verifiedMessageId, 'wevlix-message-42');
+  assert.equal(verifiedCode, '123456');
+  assert.equal(challenge.status, 'verified');
+});
+
 test('request-otp accepts a full international Yemeni phone number', async () => {
   let sentPhone;
   const server = await startAuthApp({
     sendOtpMessage: async (phone) => {
       sentPhone = phone;
+      return { messageId: 'international-phone-message' };
     },
   });
   const { port } = server.address();
@@ -197,7 +260,7 @@ test('signup OTP requests reject an existing profile before contacting the servi
   }
 });
 
-test('verify-otp checks the locally stored code for the normalized phone', async () => {
+test('verify-otp delegates the normalized phone and code to the challenge verifier', async () => {
   let tokenRequest;
   let verifiedChallenge;
   const server = await startAuthApp({
@@ -967,18 +1030,16 @@ test('verify-otp rejects a locally invalid code', async () => {
   }
 });
 
-test('request-otp reports Smart iMessage authorization failures', async () => {
+test('request-otp reports Wevlix authorization failures', async () => {
   const originalFetch = global.fetch;
   const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
+    'WEVLIX_API_KEY',
+    'WEVLIX_BASE_URL',
   ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  process.env.WEVLIX_API_KEY = 'demo-token';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     return new Response(JSON.stringify({ message: 'Unauthorized' }), {
@@ -988,7 +1049,7 @@ test('request-otp reports Smart iMessage authorization failures', async () => {
   };
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
   });
   const { port } = server.address();
 
@@ -1000,9 +1061,9 @@ test('request-otp reports Smart iMessage authorization failures', async () => {
     });
 
     const json = await response.json();
-    assert.equal(response.status, 502);
+    assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_AUTH_FAILED');
+    assert.equal(json.error_code, 'WEVLIX_AUTH_FAILED');
   } finally {
     server.close();
     global.fetch = originalFetch;
@@ -1013,39 +1074,26 @@ test('request-otp reports Smart iMessage authorization failures', async () => {
   }
 });
 
-test('request-otp rejects a message the service marks as undeliverable', async () => {
+test('request-otp rejects a Wevlix response without a message ID', async () => {
   const originalFetch = global.fetch;
   const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
+    'WEVLIX_API_KEY',
+    'WEVLIX_BASE_URL',
   ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  process.env.WEVLIX_API_KEY = 'demo-token';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
-    if (options.method === 'POST') {
-      return new Response(JSON.stringify({ sent: true, id: 43 }), {
-        status: 202,
-      });
-    }
-    return new Response(JSON.stringify({
-      id: 43,
-      status: 'unsent',
-      ack: 'failed',
-    }), {
-      status: 200,
-    });
+    return new Response(JSON.stringify({ success: true }), { status: 200 });
   };
 
   let invalidatedChallenge;
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
-    markOtpDeliveryFailed: async (phoneKey, challengeId) => {
-      invalidatedChallenge = { phoneKey, challengeId };
+    sendOtpMessage: authRouter.sendWevlixOtp,
+    markOtpDeliveryFailed: async (phoneKey, challenge) => {
+      invalidatedChallenge = { phoneKey, challenge };
     },
   });
   const { port } = server.address();
@@ -1060,9 +1108,9 @@ test('request-otp rejects a message the service marks as undeliverable', async (
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_DELIVERY_FAILED');
-    assert.match(json.error, /تعذر تسليم الرسالة/);
+    assert.equal(json.error_code, 'WEVLIX_INVALID_RESPONSE');
     assert.equal(invalidatedChallenge.phoneKey, '967771234567');
+    assert.equal(invalidatedChallenge.challenge.id, 'test-challenge');
   } finally {
     server.close();
     global.fetch = originalFetch;
@@ -1073,31 +1121,21 @@ test('request-otp rejects a message the service marks as undeliverable', async (
   }
 });
 
-test('request-otp does not treat server acknowledgement as device delivery', async () => {
+test('request-otp reports a queued Wevlix request without claiming delivery', async () => {
   const originalFetch = global.fetch;
-  const originalSetTimeout = global.setTimeout;
   const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
+    'WEVLIX_API_KEY',
+    'WEVLIX_BASE_URL',
   ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
-  global.setTimeout = (callback) => originalSetTimeout(callback, 0);
+  process.env.WEVLIX_API_KEY = 'demo-token';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
-    if (options.method === 'POST') {
-      return new Response(JSON.stringify({ sent: true, id: 44 }), {
-        status: 202,
-      });
-    }
     return new Response(JSON.stringify({
-      id: 44,
-      status: 'delivered',
-      ack: 'server',
+      success: true,
+      data: { messageId: 'wevlix-message-44', status: 'queued' },
     }), {
       status: 200,
     });
@@ -1105,7 +1143,7 @@ test('request-otp does not treat server acknowledgement as device delivery', asy
 
   let invalidatedChallenge = false;
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
     markOtpDeliveryFailed: async () => {
       invalidatedChallenge = true;
     },
@@ -1120,16 +1158,13 @@ test('request-otp does not treat server acknowledgement as device delivery', asy
     });
     const json = await response.json();
 
-    assert.equal(response.status, 504);
-    assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_DELIVERY_PENDING');
-    assert.equal(json.provider_delivery_status, 'delivered');
-    assert.equal(json.provider_delivery_ack, 'server');
+    assert.equal(response.status, 200);
+    assert.equal(json.success, true);
+    assert.equal(json.provider_delivery_status, undefined);
     assert.equal(invalidatedChallenge, false);
   } finally {
     server.close();
     global.fetch = originalFetch;
-    global.setTimeout = originalSetTimeout;
     for (const [key, value] of Object.entries(originalEnvironment)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -1137,28 +1172,26 @@ test('request-otp does not treat server acknowledgement as device delivery', asy
   }
 });
 
-test('request-otp reports when the configured WhatsApp instance is missing', async () => {
+test('request-otp reports a missing Wevlix endpoint', async () => {
   const originalFetch = global.fetch;
   const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
+    'WEVLIX_API_KEY',
+    'WEVLIX_BASE_URL',
   ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'missing-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  process.env.WEVLIX_API_KEY = 'demo-token';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
-    return new Response(JSON.stringify({ message: 'Instance not found' }), {
+    return new Response(JSON.stringify({ message: 'Not found' }), {
       status: 404,
       headers: { 'Content-Type': 'application/json' },
     });
   };
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
   });
   const { port } = server.address();
 
@@ -1172,8 +1205,7 @@ test('request-otp reports when the configured WhatsApp instance is missing', asy
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_INSTANCE_NOT_FOUND');
-    assert.match(json.error, /SMART_IMESSAGE_INSTANCE_NAME/);
+    assert.equal(json.error_code, 'WEVLIX_HTTP_404');
   } finally {
     server.close();
     global.fetch = originalFetch;
@@ -1184,23 +1216,22 @@ test('request-otp reports when the configured WhatsApp instance is missing', asy
   }
 });
 
-test('request-otp reports missing Smart iMessage credentials without sending', async () => {
+test('request-otp reports missing Wevlix credentials without sending', async () => {
   const originalFetch = global.fetch;
   const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
+    'WEVLIX_API_KEY',
+    'WEVLIX_BASE_URL',
   ].map((key) => [key, process.env[key]]));
   for (const key of Object.keys(originalEnvironment)) delete process.env[key];
   global.fetch = async (url, options) => {
     if (String(url).startsWith('http://127.0.0.1:')) {
       return originalFetch(url, options);
     }
-    throw new Error('Fetch must not be called without Smart iMessage config');
+    throw new Error('Fetch must not be called without Wevlix config');
   };
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
   });
   const { port } = server.address();
 
@@ -1214,7 +1245,7 @@ test('request-otp reports missing Smart iMessage credentials without sending', a
 
     assert.equal(response.status, 503);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_NOT_CONFIGURED');
+    assert.equal(json.error_code, 'WEVLIX_NOT_CONFIGURED');
   } finally {
     server.close();
     global.fetch = originalFetch;
@@ -1225,25 +1256,23 @@ test('request-otp reports missing Smart iMessage credentials without sending', a
   }
 });
 
-test('request-otp rejects a non-JSON successful Smart iMessage response', async () => {
+test('request-otp rejects a non-JSON successful Wevlix response', async () => {
   const originalFetch = global.fetch;
   const originalEnvironment = Object.fromEntries([
-    'SMART_IMESSAGE_API_URL',
-    'SMART_IMESSAGE_INSTANCE_NAME',
-    'SMART_IMESSAGE_API_TOKEN',
+    'WEVLIX_API_KEY',
+    'WEVLIX_BASE_URL',
   ].map((key) => [key, process.env[key]]));
-  process.env.SMART_IMESSAGE_API_URL = 'https://smart.example/api/v1';
-  process.env.SMART_IMESSAGE_INSTANCE_NAME = 'demo-instance';
-  process.env.SMART_IMESSAGE_API_TOKEN = 'demo-token';
+  process.env.WEVLIX_API_KEY = 'demo-token';
+  process.env.WEVLIX_BASE_URL = 'https://api.wevlix.com';
   global.fetch = async (url, options) => {
-    if (!String(url).startsWith('https://smart.example/')) {
+    if (!String(url).startsWith('https://api.wevlix.com/')) {
       return originalFetch(url, options);
     }
     return new Response('message sent', { status: 202 });
   };
 
   const server = await startAuthApp({
-    sendOtpMessage: authRouter.sendWhatsAppOtp,
+    sendOtpMessage: authRouter.sendWevlixOtp,
   });
   const { port } = server.address();
 
@@ -1257,7 +1286,7 @@ test('request-otp rejects a non-JSON successful Smart iMessage response', async 
 
     assert.equal(response.status, 502);
     assert.equal(json.success, false);
-    assert.equal(json.error_code, 'SMART_IMESSAGE_INVALID_RESPONSE');
+    assert.equal(json.error_code, 'WEVLIX_INVALID_RESPONSE');
   } finally {
     server.close();
     global.fetch = originalFetch;
