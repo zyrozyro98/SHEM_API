@@ -615,6 +615,20 @@ test('media upload stores payment proof images in private storage', async () => 
   assert.match(result.body.url, /^gs:\/\/test-private-media\/private\/receipts\/user-1\/.+\.jpg$/);
 });
 
+test('media upload stores profile images in private storage', async () => {
+  const result = await postMedia({
+    bytes: Buffer.from('profile image'),
+    contentType: 'image/webp',
+    mediaType: 'profiles',
+    fileName: 'profile.webp',
+  });
+
+  assert.equal(result.status, 201);
+  assert.equal(result.githubRequest, undefined);
+  assert.match(result.storageFilePaths[0], /^private\/profiles\/user-1\/.+\.webp$/);
+  assert.match(result.body.url, /^gs:\/\/test-private-media\/private\/profiles\/user-1\/.+\.webp$/);
+});
+
 test('driver license uploads use a private path identifying the owner account', async () => {
   const result = await postMedia({
     bytes: Buffer.from('driver license'),

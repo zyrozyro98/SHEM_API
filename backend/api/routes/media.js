@@ -22,7 +22,6 @@ const mediaDirectories = {
   storefronts:
     process.env.GITHUB_STOREFRONTS_DIRECTORY?.trim() || 'assets/storefronts',
   receipts: process.env.GITHUB_RECEIPTS_DIRECTORY?.trim() || 'assets/receipts',
-  profiles: process.env.GITHUB_PROFILES_DIRECTORY?.trim() || 'assets/profiles',
   wallets: process.env.GITHUB_WALLETS_DIRECTORY?.trim() || 'assets/wallets',
 };
 const privateMediaTypes = new Set([
